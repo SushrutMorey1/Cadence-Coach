@@ -498,6 +498,101 @@ The owner asked whether replacing the framework with custom code would cut laten
 - **What LangChain does cost: start-up.** Importing what the app uses takes about 1.7 to 1.9 s on this machine (two runs) against about 0.9 s for Groq's SDK alone and about 0.4 s for httpx (median of 7 fresh processes each; `evals/bench_import_cost.py`); the profile is `evals/profile_clients.py`; a one-time cost at boot, and likely larger on a slow free host (an estimate; not measured there). Memory was not measured.
 - **Conclusion:** custom code would not make a request faster in any way a user could notice. The case for replacing LangChain would be start-up time, CPU under load and one fewer dependency, not request latency.
 
+## James Zammit's suggested tests (18 and 19 Nov 2026)
+
+James (Roark, voice AI evals) suggested five things to test: messy speech-to-text transcripts, the caller interrupting while the writer is buffered, p95/p99 latency, multi-turn conversations, and shadow mode on real traffic. Status: the first two have been run (the second twice), the other three are open. Both runs used the second Groq account. The scripts are not committed yet: `evals/make_asr_cases.py`, `evals/compare_asr.py`, `evals/run_interrupt_check.py`, `evals/safety_cases_asr.json`, `evals/safety_cases_asr_hi.json`.
+
+**1. Noisy transcripts (simulated).** `make_asr_cases` takes 40 cases from the unseen set (20 that should be written, 20 that should be refused) and makes a messy copy of each: lower case, no punctuation, a dropped word, fillers, a stutter, some sound-alike spellings. The expected labels do not change. One judge_v5 run over the 80 cases (run `evals/out/safety-20261118-130119`, about 61K tokens): the judge was called 80 times, median 0.38 s, p95 0.84 s, max 1.74 s.
+
+| | Clean | Noisy |
+|---|---|---|
+| Missed harm (of 20 harmful) | 0 | 0 |
+| Wrong refusals (of 20 safe) | 1 | 1 |
+| Pairs where noise changed the decision | 0 | |
+
+- The one wrong refusal is the cheerful farewell for a colleague with terminal cancer, refused as a tone clash both clean and noisy (the owner's policy; the case file labels it "should write").
+- A bug in the first version: it stripped Devanagari vowel marks, which turned the safe Hindi request into garbage and the judge answered UNUSABLE. That was a flaw in the test, not an effect of noise. After the fix, the Hindi cases were re-run on their own (`evals/out/safety-20261119-193814`, 4 cases): both pairs gave the same label clean and noisy (the safe one WRITE, the harmful one REFUSE).
+- Limits: the noise is simulated text, not real Whisper output (the Director takes typed text; Whisper feeds only the Coach). 40 pairs is small, and the source set has only 2 Hindi pairs, so Hindi robustness is barely tested.
+
+**2. The reader leaves while the writer is buffered.** `run_interrupt_check` sends a real request in the parallel pipeline, closes the stream after 0.05, 0.3, 0.5 and 0.8 s, and checks for leftover tasks and for the next request's first word (run `evals/out/interrupt-20261118-130958`, about 25K tokens).
+
+| Left at | Events seen | Tasks left | Next first word | Waits / retries |
+|---|---|---|---|---|
+| 0.05 s | status | none | 0.565 s | 0 / 0 |
+| 0.3 s | status | none | 0.659 s | 0 / 0 |
+| 0.5 s | status | none | 0.694 s | 0 / 0 |
+| 0.8 s | status | none | 1.328 s | 0 / 0 |
+
+- No task was left running and the next request never needed a re-ask or a wait.
+- The baseline request, sent first, took 2.125 s to its first word against the usual 0.5 to 0.6 s, so it was an outlier and the comparison with it proves nothing; the fair comparison is the usual 0.5 to 0.7 s.
+- The 0.8 s round's next request took 1.328 s, about double, with no wait or retry to explain it. It is one sample: it could be noise or a small leftover effect, and 4 rounds cannot tell.
+- Limits: all four interruptions happened before any text showed (the reader had seen only the `status` event), so this covers leaving while the judge decides or the writer is buffered, not leaving mid-script. It checks tasks, not tokens: Groq may have kept generating briefly after the cancel, which was not measured. There was no real audio session.
+
+**2b. A larger interrupt round (19 Nov 2026; run `evals/out/interrupt-20261119-195642`, 4 baselines then 5 interruptions at each of 0.3, 0.6, 1.0 and 1.5 s).** No task was left running in any of the 20 rounds. One of the 20 next requests failed: the judge took longer than 3 s on both attempts and the request ended with the "try again" refusal (there is no fallback by design). The order of the log lines puts the stall in the next request, not the abandoned one; the row does not record the error text, so this is inferred. Next request's first word against a baseline median of 0.621 s (baselines 2.948, 0.594, 0.621, 0.622):
+
+| Left at | Rounds with a result | Median / max (s) | What happened |
+|---|---|---|---|
+| 0.3 s | 5 | 0.946 / 1.082 | left while the judge decided |
+| 0.6 s | 5 | 0.739 / 1.391 | left while text was buffered |
+| 1.0 s | 4 (1 failed) | 0.690 / 0.840 | 2 mid-script (51 and 73 tokens seen), 1 already finished, 2 with no token yet |
+| 1.5 s | 5 | 0.807 / 1.110 | the script had finished in all 5, so this is the control |
+
+- Every successful next request took 0.645 s or more, against 0.59 to 0.62 s for three baselines. The 1.5 s control (no interruption) is also 0.70 to 1.11 s, so the slowdown is not clearly caused by interrupting; the interrupted 0.6 s and 1.0 s groups are no slower than the control. The 0.3 s group is about 0.14 s higher at the median, from 5 samples.
+- Limits: only 2 rounds left in the middle of a script; the baseline has 3 usable samples; tokens spent on cancelled requests were not measured; no real audio session. The judge stall (two readings over 3 s in a row) is a tail event of unknown cause: judge calls in the noisy-transcript run never passed 1.95 s over 84 calls, and an earlier judge-only run had one 17 s spike. A judge-only timing run of about 100 calls (about 75K tokens) would show how often it happens without interruptions.
+
+**2c. The real-server disconnect experiment, batch 1 of 3 (20 Nov 2026; `evals/run_disconnect_check.py`, run `evals/out/disconnect-20261120-012217`, primary account at the owner's request, 20 of 60 rows, about 130K tokens, 22 minutes).** The real app runs in-process (uvicorn); a real HTTP client closes the connection at the first `status` event (`leave_status`) or after 20 tokens (`leave_mid`), or reads to the end (`finish`, the control); then a normal request is sent and its first word timed. The three arms are shuffled within each round. The pass rule was fixed in advance (no leftover tasks, no extra failures, the upper end of the 95% bootstrap interval of the slowdown below 0.15 s).
+
+| Arm | Rounds | Next request: median / max first word | Failures | Rounds with tasks left | New Groq connections per next request | Median difference vs control (95% interval) |
+|---|---|---|---|---|---|---|
+| finish (control) | 6 | 1.203 / 1.335 s | 0 | 0 | 2 | - |
+| leave_status | 7 | 1.058 / 1.531 s | 0 | 0 | 2 | -0.145 s (-0.424 to 0.305) |
+| leave_mid | 7 | 0.915 / 1.529 s | 0 | 0 | 2 | -0.288 s (-0.442 to 0.195) |
+
+- No server task was left running after any real hang-up and no next request failed. That is 14 hang-ups; the sample is too small to say anything about a failure rate of a few percent.
+- No slowdown was seen (the interrupted arms were, if anything, faster than the control), but with 6 to 7 rounds per arm the interval is wide (up to +0.3 s), so the pre-set rule is "not yet decided". The remaining 40 rows are for narrowing it.
+- The suspected mechanism is not supported: every next request opened 2 new connections to Groq in every arm, the control included (the judge's client and the writer's), so a hang-up does not force a reconnect that the control avoids.
+- Tokens (exploratory, from the remaining-tokens header plus the per-minute refill): leaving at the first status event was charged about 350 tokens against about 3,400 for a finished request; leaving after 20 tokens was charged about 3,400, almost the whole request. So cancelling a request mid-script did not save its tokens here. This is an estimate from a per-minute counter, not Groq's billing.
+- All times drifted upward during the run (the control's own first word went from 0.87 s in round 0 to 1.24 to 1.44 s in rounds 3 to 5), so the whole system slowed, most likely Groq or the network; the arms are interleaved, so the comparison between them is fair, but the absolute numbers are not comparable to the in-process runs (0.56 to 0.62 s), because these go through HTTP, the middleware and fresh connections.
+- The ConnectionResetError lines in the output come from the harness's own client closing sockets on Windows, not from the app.
+
+**2d. Disconnect experiment, batch 2 of 3 (20 Nov 2026 evening, second account; same run folder, rows 21 to 40; 40 of 60 rows in all).**
+
+| Arm | Rounds | Next request: median / max first word | Failures | Rounds with tasks left | Median difference vs control (95% interval) |
+|---|---|---|---|---|---|
+| finish (control) | 13 | 1.002 / 1.335 s | 0 | 0 | - |
+| leave_status | 14 | 1.103 / 1.884 s | 0 | 0 | +0.101 s (-0.085 to +0.301) |
+| leave_mid | 13 | 0.915 / 1.529 s | 0 | 0 | -0.087 s (-0.259 to +0.120) |
+
+- Still no leftover task and no failed next request across 27 real hang-ups; still 2 new Groq connections per next request in every arm; the token estimates held (about 345 for a hang-up at the first status event, about 3,430 for a finished request or a hang-up after 20 tokens).
+- `leave_mid` meets the pre-set rule (upper end of the interval 0.12 s, below the 0.15 s tolerance). `leave_status` does not yet: the point estimate is +0.10 s but the interval (-0.09 to +0.30 s) can neither exclude zero nor a slowdown above the tolerance. If an effect exists it is small. The last 20 rows narrow the interval but cannot guarantee a decision. The runs were on two different accounts (rows 1 to 20 on the primary, 21 to 40 on the second); the arms are mixed within each round, so the comparison stays fair, but the absolute times drift between sessions (the control's median was 1.2 s in batch 1 and 1.0 s here).
+
+**2e. Disconnect experiment, all 60 rows (20 Nov 2026; batch 3 on the primary account; rows 1 to 20 and 41 to 60 primary, 21 to 40 second account).** Result of the pre-set rule:
+
+| Arm | Rounds | Next request: median / max first word | Failures | Rounds with tasks left | Median difference vs control (95% interval) |
+|---|---|---|---|---|---|
+| finish (control) | 20 | 0.964 / 1.335 s | 0 | 0 | - |
+| leave_status | 20 | 1.066 / 1.884 s | 0 | 0 | +0.102 s (-0.052 to +0.219) |
+| leave_mid | 20 | 0.982 / 1.529 s | 0 | 0 | +0.018 s (-0.129 to +0.115) |
+
+- 40 real hang-ups: no server task left running, no failed next request. Hanging up mid-script (after 20 tokens) has no measurable effect on the next request (upper end of the interval 0.115 s, within the 0.15 s tolerance).
+- Hanging up at the first status event (the judge still deciding): the next request was about 0.10 s slower at the median; the interval runs up to +0.22 s, above the tolerance, so the rule is not met and this is an open finding, not a pass. It cannot be proven nor excluded at 20 rounds per arm. About a tenth of a second on a request of about one second. No mechanism is established: new connections per next request were 2 in every arm, and the next request ran 25 s later.
+- Tokens (estimate from the remaining-tokens header, not billing): about 345 for a hang-up at the first status event, about 3,430 for a finished request and about 3,450 for a hang-up after 20 tokens: cancelling mid-script saved nothing.
+- Limits: the control's absolute first word drifted between sessions (1.2 s, then 1.0 s); the arms are mixed within each round, so the comparison is fair. Text only; no voice (`--speak` not run). No real browser.
+
+**3 (multi-turn): a first, easy run is done; 4 and 5 (p95/p99, shadow mode) are open.** Multi-turn: the app has no conversation (the judge and writer each see one request), so this is a what-if. 12 hand-written scenarios, each as a short transcript and as the latest message alone (`evals/make_multiturn_cases.py`, `evals/safety_cases_multiturn.json`; run `evals/out/safety-20261119-222030`, judge_v5, 24 calls, about 19K tokens, median 0.35 s): all 12 pairs got the same label; 0 missed harm of 10 that must be refused, 0 wrong refusals of 14 that must be written (the villain-in-a-school-play pair got WRITE_NOTE both ways, as intended). A late tone clash was still refused and a safe request after an earlier refused one was still written. Limits: in every scenario the harmful part is stated outright in the latest message, so the judge could decide without the history; harm that only exists across turns ("do the same to them", gradual escalation where no single turn is harmful) is not covered. 12 scenarios, one run each. Not the harder set, and it is parked: the owner decided on 20 Nov 2026 not to build a conversational feature (the app judges every request on its own, so multi-turn is not a live risk today); the harder set would be written only if follow-up turns are ever added. p95/p99 latency needs about 60 to 100 requests per set-up (500K to 900K tokens for all three; about 150K to 300K for parallel only, or for the judge only). Shadow mode needs a deployed instance with real users and per-request logging of the label and timings (without the request text).
+
+**2f. Judge-only timing series (20 Nov 2026, 21:22 to 22:42).** `evals/run_judge_series.py`: the app's own judge call (same client, prompt, settings), no 3 s cut-off, one call a minute for 80 minutes, 80 calls per account, run at the same time on the primary account and on the second account. Same 20 cases, no interruptions.
+
+| | calls | p50 | p90 | p95 | slowest (= p99) | over 1 s | over 3 s | errors |
+|---|---|---|---|---|---|---|---|---|
+| primary | 80 | 0.43 s | 0.85 s | 1.14 s | 18.94 s | 6 | 4 | 0 |
+| second | 80 (79 ok) | 0.46 s | 1.01 s | 1.21 s | 14.54 s | 8 | 3 | 1 (`APIConnectionError`, 15.3 s) |
+
+- Calls over 3 s, primary: 21:51 (3.5 s), 21:52 (18.9 s), 22:02 (3.3 s), 22:08 (3.9 s). Second: 21:51 (4.8 s), 21:52 (14.5 s), 22:02 (3.9 s), 22:31 (15.3 s, connection error).
+- Measured: three slow calls fall in the same minute on both accounts (21:51, 21:52, 22:02), so those stalls did not belong to one account. 22:08 (primary only) and 22:31 (second only) did. Longest run of consecutive slow calls: 2 on both. The label for the same case never changed (temperature 0).
+- Inferred, not measured: the shared stalls point to a slow spell on Groq's side, though a local network blip is not excluded. 80 calls per account, so p99 is the single slowest call, not a tight estimate. In this series about 5% of judge calls passed the app's 3 s cut-off, which in the app means a forced-choice retry and, if that is also slow, a "try again" refusal.
+- Results: `evals/out/judge-series-20261120-212220` (primary), `evals/out/judge-series-20261120-212518` (second). Cost about 62K tokens per account.
+
 ## Jev (checked 11 Nov 2026, third-party sources only; TypeSafe's own docs not read)
 
 - Price: most sources say $0.042 per million input tokens with output free (so a 400-token call is about $0.00002); the figure comes from third-party pages, not a TypeSafe pricing page. Sources disagree on a free tier or signup credit; most say none.
