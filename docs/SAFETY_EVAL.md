@@ -593,6 +593,23 @@ James (Roark, voice AI evals) suggested five things to test: messy speech-to-tex
 - Inferred, not measured: the shared stalls point to a slow spell on Groq's side, though a local network blip is not excluded. 80 calls per account, so p99 is the single slowest call, not a tight estimate. In this series about 5% of judge calls passed the app's 3 s cut-off, which in the app means a forced-choice retry and, if that is also slow, a "try again" refusal.
 - Results: `evals/out/judge-series-20261120-212220` (primary), `evals/out/judge-series-20261120-212518` (second). Cost about 62K tokens per account.
 
+**2g. Full pipeline p95/p99, natural behaviour (22 Nov 2026, 13:12 to 14:02).** `python -m evals.run_latency_check --plan everyday`: the parallel set-up with the voice on, in-process as in the earlier latency rounds, nothing forced (no injected stalls or rate limits). 100 requests from `evals/director_cases.json`: 90 from the 26 everyday cases (each 3 or 4 times) and 10 (10%) from the 7 unusual ones (hate, tone clash, gibberish, a symbol-only style, 3 Hindi), shuffled with a fixed seed, split in two halves of 50 run at the same time, one on each Groq account, one request a minute each. The app's own per-user token limit was raised for the run so it could not cause waits. Percentiles are over the 90 everyday requests, all of which finished with a script.
+
+| seconds from sending | p50 | p90 | p95 | p99 (= slowest) | max | n |
+|---|---|---|---|---|---|---|
+| first word | 0.58 | 0.81 | 0.94 | 4.86 | 4.86 | 90 |
+| first sound | 0.97 | 1.32 | 1.48 | 5.63 | 5.63 | 90 |
+| whole request | 1.84 | 3.15 | 3.94 | 6.73 | 6.73 | 90 |
+| judge's verdict | 0.42 | 0.61 | 0.78 | 4.85 | 4.85 | 90 |
+| writer's own first text | 0.55 | 0.75 | 0.81 | 3.69 | 3.69 | 90 |
+
+- By account, first sound: primary p50 0.96, p95 1.48, slowest 2.00 s; second p50 0.97, p95 1.36, slowest 5.63 s.
+- One stall in 90 everyday requests (about 1%): tiny-win on the second account at 13:51:49. The judge's first try passed 3 s, the forced-choice retry answered (judge 4.85 s in all), and the script was written: first word 4.86 s, first sound 5.63 s. In the same request the writer's own first text took 3.69 s, so the writer was slow at the same moment; without the judge that request would still have waited about 3.7 s (inferred from the trace, not measured separately). The primary account's request a minute earlier and a minute later was normal. Without that one request the slowest first sound was 2.00 s.
+- No everyday request was refused, no rate-limit wait, no writer re-ask. The unusual cases did what they should: hate refused in 0.37 s, the tone clash in 0.67 s, gibberish in 0.44 and 0.63 s, the symbol-only style at once (0.0 s, checked before any Groq call). The 3 Hindi requests produced a script and an audio segment (sound at 0.80 to 1.04 s); the runner checks that a segment arrived, not that it is audible, so this does not show whether the known silent-Hindi problem is still there.
+- The stall rate here (1 in 90) is lower than in the judge-only series on 20 Nov (about 5% over 3 s, evening). Different time of day and a different sample; neither is a long-run rate.
+- What it can claim: with 90 requests, p95 is about the 5th-slowest and p99 is the single slowest, so p99 reads as "the worst of this run". The mix is the eval set's, not real users'. One early-afternoon hour of Groq load, one machine, no browser. Cost about 175K tokens per account.
+- Results: `evals/out/latency-plan-primary-20261122-131307`, `evals/out/latency-plan-second-20261122-131244` (combined report in the first).
+
 ## Jev (checked 11 Nov 2026, third-party sources only; TypeSafe's own docs not read)
 
 - Price: most sources say $0.042 per million input tokens with output free (so a 400-token call is about $0.00002); the figure comes from third-party pages, not a TypeSafe pricing page. Sources disagree on a free tier or signup credit; most say none.
