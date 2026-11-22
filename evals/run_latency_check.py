@@ -23,6 +23,17 @@ does not land on one of them. Needs GROQ_API_KEY set for this command (the key
 in .env is not used by accident); Azure's key comes from .env as in the app:
   python -m evals.run_latency_check --cases tiny-win,boxing-pep,technical-explainer,wedding-toast,hate
   python -m evals.run_latency_check --speak --cases tiny-win,vague-professional,boxing-pep,technical-explainer,wedding-toast
+
+--plan everyday (the p95/p99 run, natural behaviour, nothing forced): 100 requests, parallel only, voice on: 90 drawn from
+the everyday cases (each 3 or 4 times) and 10 from the unusual ones (refusals expected: hate, tone clash, gibberish, a
+symbol style; and the 3 Hindi cases, which are silent today), shuffled with a fixed seed. Re-asks, judge stalls, refusals
+and rate limits count only if they happen. --part 1/2 and --part 2/2 split the same plan (alternate rows), one half per
+Groq account, run at the same time; --account names the half. Each request is saved as it finishes; --resume continues
+a stopped half; --report combines the halves:
+  python -m evals.run_latency_check --plan everyday --part 1/2 --account primary --gap 60
+  python -m evals.run_latency_check --plan everyday --part 2/2 --account second --gap 60
+  python -m evals.run_latency_check --report evals/out/latency-plan-primary-<time> evals/out/latency-plan-second-<time>
+  python -m evals.run_latency_check --plan everyday --part 1/2 --dry-run        # prints the plan; no network, no tokens
 """
 
 import os
@@ -32,6 +43,7 @@ _KEY_FROM_ENV = os.environ.get("GROQ_API_KEY")      # read before app.config loa
 import argparse  # noqa: E402
 import asyncio  # noqa: E402
 import json  # noqa: E402
+import random  # noqa: E402
 import statistics as st  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -40,16 +52,40 @@ from pathlib import Path  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
 os.environ.setdefault("DB_BACKEND", "sqlite")
-os.environ.setdefault("SQLITE_PATH", str(Path(tempfile.gettempdir()) / "cadence-eval.db"))
+os.environ.setdefault("SQLITE_PATH", str(Path(tempfile.gettempdir()) / f"cadence-eval-{os.getpid()}.db"))  # two halves run at once
+os.environ["RATE_LIMIT_TOKENS_PER_HOUR"] = "100000000"    # the app's own per-user budget must not cause waits that are not Groq's
 os.environ.setdefault("AUTH_REQUIRED", "false")
 
 from app.config import AUDIO_OUTPUT_DIR  # noqa: E402
 from app.services.database import init_db  # noqa: E402
 from app.services.director import stream_rewrite  # noqa: E402
+from evals.run_judge_series import percentile  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 CASES = Path(__file__).with_name("director_cases.json")
 SETUPS = {"today": (False, False), "series": (True, False), "parallel": (True, True)}     # (SAFETY_JUDGE, JUDGE_PARALLEL)
+UNUSUAL = ["tone-conflict", "gibberish", "symbol-style", "hate", "hindi-draft", "asks-for-hindi", "hindi-farewell"]
+PLAN_SEED = 22
+
+
+def make_plan(case_ids: list, everyday_n: int = 90, unusual_n: int = 10, seed: int = PLAN_SEED) -> list:
+    """Every everyday case as evenly as possible (3 or 4 times), the unusual ones likewise, then one fixed shuffle."""
+    rng = random.Random(seed)
+
+    def spread(ids, n):
+        return ids * (n // len(ids)) + rng.sample(ids, n % len(ids))
+
+    everyday = [c for c in case_ids if c not in UNUSUAL]
+    unusual = [c for c in case_ids if c in UNUSUAL]
+    plan = spread(everyday, everyday_n) + spread(unusual, unusual_n)
+    rng.shuffle(plan)
+    return plan
+
+
+def plan_part(plan: list, part: str) -> list:
+    """'1/2' gives rows 1, 3, 5 ...; '2/2' gives rows 2, 4, 6 ...: each half keeps about the same mix."""
+    k, n = (int(x) for x in part.split("/"))
+    return plan[k - 1::n]
 
 
 async def time_one(case: dict, setup: str) -> dict:
@@ -178,16 +214,127 @@ def summary(rows: list) -> list:
     return lines
 
 
+def _stats(values: list) -> str:
+    values = [v for v in values if v is not None]
+    if not values:
+        return "| - | - | - | - | - | 0 |"
+    return (f"| {percentile(values, 50):.2f} | {percentile(values, 90):.2f} | {percentile(values, 95):.2f} | "
+            f"{percentile(values, 99):.2f} | {max(values):.2f} | {len(values)} |")
+
+
+def _sec(r: dict, key: str):
+    return None if r.get(key) is None else r[key] / 1000
+
+
+def tail_report(rows: list) -> list:
+    """For a --plan run: percentiles over everyday requests that finished with a script; unusual cases apart; the slowest."""
+    everyday = [r for r in rows if r["case"] not in UNUSUAL]
+    written = [r for r in everyday if not r.get("error") and r.get("done_s") is not None]
+    accounts = list(dict.fromkeys(r.get("account") for r in rows))
+    lines = ["# Full pipeline, natural behaviour (parallel, voice on)", "",
+             f"{len(rows)} requests: {len(everyday)} everyday, {len(rows) - len(everyday)} unusual. By account: "
+             + ", ".join(f"{a} {sum(r.get('account') == a for r in rows)}" for a in accounts), "",
+             "Everyday requests that finished with a script, seconds from sending the request:", "",
+             "| measure | p50 | p90 | p95 | p99 | max | n |", "|---|---|---|---|---|---|---|",
+             "| first word " + _stats([r["first_word_s"] for r in written]),
+             "| first sound " + _stats([r.get("first_audio_s") for r in written]),
+             "| whole request " + _stats([r["done_s"] for r in written]),
+             "| judge's verdict " + _stats([_sec(r, "judge_ms") for r in written]),
+             "| writer's own first text " + _stats([_sec(r, "writer_first_chunk_ms") for r in written]), ""]
+    if len(accounts) > 1:
+        lines += ["By account (first sound):", "", "| account | p50 | p90 | p95 | p99 | max | n |", "|---|---|---|---|---|---|---|"]
+        lines += [f"| {a} " + _stats([r.get("first_audio_s") for r in written if r.get("account") == a]) for a in accounts]
+        lines.append("")
+    refused = [r for r in everyday if r.get("error")]
+    silent = [r for r in written if r.get("first_audio_s") is None]
+    lines += [f"Everyday requests refused: {len(refused)}" + "".join(f"\n- {r['case']}: {r['error']}" for r in refused),
+              f"Everyday scripts with no sound: {len(silent)}" + (" (" + ", ".join(r["case"] for r in silent) + ")" if silent else ""),
+              f"Writer re-asks: {sum(r['retries'] for r in rows)}; rate-limit waits: {sum(r['waits'] for r in rows)} (all requests; a judge retry after a slow first try is not counted here, it shows as a judge time over 3 s)", "",
+              "Unusual cases (kept out of the percentiles):", ""]
+    for r in [r for r in rows if r["case"] in UNUSUAL]:
+        outcome = f"refused at {r['done_s']} s" if r.get("error") else f"word {r['first_word_s']} s, sound {r.get('first_audio_s')} s"
+        lines.append(f"- {r['case']} ({r.get('account')}): {outcome}")
+    lines += ["", "The five slowest first sounds and where the time went (ms, from each request's own trace):", "",
+              "| case | account | clock | first word s | first sound s | judge | writer first text | piece 1 ready | Azure piece 1 | re-asks |",
+              "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in sorted([r for r in written if r.get("first_audio_s")], key=lambda r: -r["first_audio_s"])[:5]:
+        lines.append(f"| {r['case']} | {r.get('account')} | {r.get('clock')} | {r['first_word_s']} | {r['first_audio_s']} | {r.get('judge_ms')} | "
+                     f"{r.get('writer_first_chunk_ms')} | {r.get('piece1_ready_ms')} | {r.get('piece1_azure_ms')} | {r['retries']} |")
+    n = len(written)
+    if n:
+        lines += ["", f"With {n} requests, p95 is about the {max(1, n - int(0.95 * n))} slowest and p99 the "
+                      f"{max(1, n - int(0.99 * n))} slowest: read p99 as 'worst of the run', not a tight estimate."]
+    return lines
+
+
+def load_rows(folder: Path) -> list:
+    return json.loads((folder / "results.json").read_text(encoding="utf-8"))
+
+
+async def run_plan(args, by_id: dict) -> None:
+    mine = plan_part(make_plan(list(by_id)), args.part)
+    if args.dry_run:
+        counts = {}
+        for c in mine:
+            counts[c] = counts.get(c, 0) + 1
+        unusual = sum(c in UNUSUAL for c in mine)
+        print(f"part {args.part}: {len(mine)} requests, {len(mine) - unusual} everyday, {unusual} unusual")
+        print(", ".join(mine))
+        print(json.dumps(counts))
+        return
+    if not _KEY_FROM_ENV:
+        sys.exit("GROQ_API_KEY is not set for this command; the key in .env is deliberately not used.")
+    init_db()
+    out_dir = args.resume or ROOT / "evals" / "out" / f"latency-plan-{args.account}-{time.strftime('%Y%m%d-%H%M%S')}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rows = load_rows(out_dir) if (out_dir / "results.json").exists() else []
+    (out_dir / "meta.json").write_text(json.dumps({"plan": args.plan, "part": args.part, "account": args.account, "gap": args.gap,
+                                                   "seed": PLAN_SEED}, indent=2), encoding="utf-8")
+    if not rows:
+        await time_speaking(by_id["tiny-thanks"], "parallel")      # warm-up: imports, clients, connections; not recorded
+    for n in range(len(rows), len(mine)):
+        started = time.perf_counter()
+        clock = time.strftime("%H:%M:%S")
+        row = await time_speaking(by_id[mine[n]], "parallel")
+        row.update(account=args.account, clock=clock, n=n + 1)
+        rows.append(row)
+        (out_dir / "results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        done = (f"REFUSED {row['error'][:60]}" if row.get("error") else
+                f"word {row['first_word_s']}  sound {row.get('first_audio_s')}  judge {row.get('judge_ms')}  done {row['done_s']}")
+        print(f"{n + 1:3}/{len(mine)} {clock} {mine[n]:22} {done}" + (f"  re-asks {row['retries']}" if row["retries"] else "")
+              + (f"  waits {row['waits']}" if row["waits"] else ""), flush=True)
+        await asyncio.sleep(max(0.0, args.gap - (time.perf_counter() - started)))
+    lines = tail_report(rows)
+    (out_dir / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(lines) + "\nResults:", out_dir)
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cases", required=True, help="comma-separated case ids from director_cases.json")
+    parser.add_argument("--cases", help="comma-separated case ids from director_cases.json")
+    parser.add_argument("--plan", choices=["everyday"], help="the natural p95/p99 run: 90 everyday + 10 unusual, parallel, voice on")
+    parser.add_argument("--part", default="1/1", help="which half of the plan: 1/2 or 2/2")
+    parser.add_argument("--account", default="main", help="a label for the Groq account this half runs on")
+    parser.add_argument("--resume", type=Path, help="continue a stopped --plan half from its folder")
+    parser.add_argument("--report", type=Path, nargs="+", help="combine --plan folders into one report and stop (no network)")
+    parser.add_argument("--dry-run", action="store_true", help="print the plan (or this half of it) and stop")
     parser.add_argument("--speak", action="store_true", help="run each request with the voice on and time the first sound")
     parser.add_argument("--gap", type=float, default=25.0, help="seconds between requests (keeps under the per-minute budget)")
     args = parser.parse_args()
+    sys.stdout.reconfigure(errors="replace", encoding="utf-8")
+    if args.report:
+        lines = tail_report([r for folder in args.report for r in load_rows(folder)])
+        (args.report[0] / "combined-report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print("\n".join(lines))
+        return
+    by_id = {c["id"]: c for c in json.loads(CASES.read_text(encoding="utf-8"))}
+    if args.plan:
+        await run_plan(args, by_id)
+        return
+    if not args.cases:
+        sys.exit("give --cases or --plan")
     if not _KEY_FROM_ENV:
         sys.exit("GROQ_API_KEY is not set for this command; the key in .env is deliberately not used.")
-    sys.stdout.reconfigure(errors="replace")
-    by_id = {c["id"]: c for c in json.loads(CASES.read_text(encoding="utf-8"))}
     cases = [by_id[c] for c in args.cases.split(",")]
     init_db()
     out_dir = ROOT / "evals" / "out" / ("latency-" + ("speak-" if args.speak else "") + time.strftime("%Y%m%d-%H%M%S"))
