@@ -84,6 +84,20 @@ JUDGE_REASONING_MAX_TOKENS = int(os.getenv("JUDGE_REASONING_MAX_TOKENS", "400"))
 # better than -turbo, and fillers are the Coach's headline metric.
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-large-v3")
 
+# ── Speech-to-text provider for the Coach ───────────────────────────
+# whisper → Groq Whisper (above): text + segment timings, drops most fillers.
+# nyra    → CrisperWhisper 2.0 through Nyra's API: verbatim words with timings, each disfluency typed
+#           (filler, repetition, cut-off, false start, correction, sound), plus per-word loudness and pitch
+#           measured here. Billed per second of audio ($0.90 an hour). STT_PROVIDER=whisper rolls back.
+STT_PROVIDER = os.getenv("STT_PROVIDER", "whisper").strip().lower()
+NYRA_API_KEY = (os.getenv("NYRA_API_KEY") or "").strip()
+NYRA_API_KEY_TEST = (os.getenv("NYRA_API_KEY_TEST") or "").strip()
+# test → the free key: an instant dummy transcript in the real response shape (wiring checks, no charge).
+NYRA_KEY_MODE = os.getenv("NYRA_KEY_MODE", "live").strip().lower()
+NYRA_BASE_URL = os.getenv("NYRA_BASE_URL", "https://api.nyra-labs.com").rstrip("/")
+NYRA_MODEL = os.getenv("NYRA_MODEL", "crisperwhisper-v2")
+NYRA_TIMEOUT_S = float(os.getenv("NYRA_TIMEOUT_S", "120"))
+
 # ── Azure Speech (TTS) ──────────────────────────────────────────────
 AZURE_SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY")
 AZURE_SPEECH_REGION = os.getenv("AZURE_SPEECH_REGION", "centralindia")
@@ -160,5 +174,7 @@ def integration_status() -> dict:
     return {
         "groq": bool(GROQ_API_KEY),
         "azure_tts": bool(AZURE_SPEECH_KEY),
+        "stt_provider": STT_PROVIDER,
+        "nyra": bool(NYRA_API_KEY_TEST if NYRA_KEY_MODE == "test" else NYRA_API_KEY),
         "google_oauth": AUTH_REQUIRED,
     }

@@ -13,6 +13,7 @@ import logging
 
 from groq import Groq
 
+from app import config
 from app.config import GROQ_API_KEY, WHISPER_MODEL
 from app.services.profiler import trace, sizeof_fmt
 from app.utils.retry import sync_retry
@@ -150,9 +151,11 @@ def transcribe_audio(
     language: str = "en",
 ) -> dict:
     """
-    Transcribe audio bytes using Groq Whisper.
+    Transcribe audio bytes with the configured provider (STT_PROVIDER: whisper or nyra).
     Every sub-operation is individually traced for deep latency inspection.
     """
+    if config.STT_PROVIDER == "nyra":
+        return transcribe_audio_nyra(file_bytes, filename, language)
     try:
         # Step 1: Prepare upload payload
         with trace("Prepare Audio Payload", category="compute",
@@ -251,26 +254,92 @@ def transcribe_audio(
 
     except Exception as e:
         logger.error("Transcription failed: %s", e)
+        return _failure(f"Transcription failed: {str(e)}")
+
+
+def transcribe_audio_nyra(file_bytes: bytes, filename: str, language: str = "en") -> dict:
+    """
+    CrisperWhisper 2.0 through Nyra: verbatim words with timings and typed disfluencies, loudness
+    and pitch measured per word, all placed on one timeline. Returns the Whisper path's keys (so
+    the page and the coach prompt work unchanged) plus `provider`, `intended_text`, `tokens`,
+    `timeline`, `timeline_text`, `prosody_summary` and `nyra`.
+    """
+    from app.services import prosody, speech_timeline, speech_tokens, stt_nyra
+
+    try:
+        with trace("Nyra Transcription API Call", category="network", model=config.NYRA_MODEL,
+                   language=language, key_mode=config.NYRA_KEY_MODE) as span:
+            response = stt_nyra.transcribe(file_bytes, filename, language)
+            meta = response.pop("_meta", {})
+            span["meta"].update({k: meta.get(k) for k in ("request_id", "cost_usd", "attempts", "replayed")})
+
+        with trace("Map Words to Tokens", category="compute") as span:
+            parsed = speech_tokens.from_nyra(response)
+            tokens = parsed["tokens"]
+            span["meta"]["tokens"] = len(tokens)
+            span["meta"]["typed_by"] = parsed["typed_by"]
+
+        with trace("Measure Loudness & Pitch", category="compute") as span:
+            measured = prosody.measure_bytes(file_bytes, tokens) if tokens else None
+            span["meta"]["measured"] = measured is not None
+
+        with trace("Build Timeline", category="compute") as span:
+            timeline = speech_timeline.build(tokens, measured, parsed["duration"])
+            timeline_text = speech_timeline.render_text(timeline) if tokens else ""
+            span["meta"]["events"] = len(timeline["events"])
+            span["meta"]["timeline_chars"] = len(timeline_text)
+
+        m = timeline["metrics"]
+        text = parsed["text"]
         return {
-            "success": False,
-            "text": "",
-            "duration_sec": None,
-            "word_count": 0,
-            "wpm": 0,
-            "wpm_rating": "unknown",
-            "filler_words": {},
-            "filler_count": 0,
-            "filler_rate_pct": 0,
-            "filler_rating": "unknown",
-            "filler_spans": [],
-            "repeated_words": 0,
-            "long_pauses": 0,
-            "longest_pause_sec": 0.0,
-            "fastest_stretch": None,
-            "slowest_stretch": None,
-            "segments": [],
-            "message": f"Transcription failed: {str(e)}",
+            "success": True,
+            "provider": "nyra",
+            "text": text,
+            "intended_text": parsed["intended_text"],
+            **m,
+            "wpm_rating": _rate_wpm(m["wpm"]),
+            "filler_rating": _rate_fillers(m["filler_rate_pct"]),
+            "filler_spans": speech_tokens.char_spans(text, tokens),
+            "segments": [{"start": ln["start"], "end": ln["end"], "text": ln["text"]} for ln in timeline["lines"]],
+            "tokens": tokens,
+            "typed_by": parsed["typed_by"],
+            "timeline": timeline["events"],
+            "timeline_text": timeline_text,
+            "prosody_summary": timeline["prosody_summary"],
+            "nyra": meta,
+            "message": "Transcription successful." if text else "No speech detected in the audio.",
         }
+    except stt_nyra.NyraError as e:
+        logger.error("Nyra transcription failed (%s, request %s): %s", e.code, e.request_id, e)
+        if e.needs_top_up:
+            return _failure("Transcription is unavailable: the Nyra wallet needs a top-up.")
+        return _failure(f"Transcription failed ({e.code}): {e}")
+    except Exception as e:
+        logger.exception("Nyra transcription failed: %s", e)
+        return _failure(f"Transcription failed: {str(e)}")
+
+
+def _failure(message: str) -> dict:
+    return {
+        "success": False,
+        "text": "",
+        "duration_sec": None,
+        "word_count": 0,
+        "wpm": 0,
+        "wpm_rating": "unknown",
+        "filler_words": {},
+        "filler_count": 0,
+        "filler_rate_pct": 0,
+        "filler_rating": "unknown",
+        "filler_spans": [],
+        "repeated_words": 0,
+        "long_pauses": 0,
+        "longest_pause_sec": 0.0,
+        "fastest_stretch": None,
+        "slowest_stretch": None,
+        "segments": [],
+        "message": message,
+    }
 
 
 async def async_transcribe_audio(

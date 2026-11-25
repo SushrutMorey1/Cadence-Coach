@@ -21,7 +21,8 @@ os.environ["AZURE_SPEECH_KEY"] = "test-azure-key"
 os.environ["SESSION_SECRET_KEY"] = "test-session-secret"
 os.environ["STARTUP_CHECKS"] = "0"        # no network at boot
 os.environ["SAFETY_JUDGE"] = "off"        # the app default is ON; tests that need it patch it (test_judge_default.py)
-for _k in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"):
+os.environ["STT_PROVIDER"] = "whisper"    # tests that need Nyra patch it; no test ever reaches the real API
+for _k in ("GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "NYRA_API_KEY", "NYRA_API_KEY_TEST"):
     os.environ.pop(_k, None)
 
 from app.services.database import init_db  # noqa: E402

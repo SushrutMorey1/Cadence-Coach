@@ -49,3 +49,6 @@ htmlcov/
 
 # ── Quality eval output ──
 evals/out/
+# Coach test recordings: your voice stays on this machine (truth.json can be committed if you choose)
+evals/coach_clips/*
+!evals/coach_clips/truth.json

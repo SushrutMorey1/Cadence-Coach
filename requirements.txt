@@ -11,6 +11,10 @@ pydantic==2.11.3
 uvicorn==0.34.3
 python-multipart==0.0.20
 
+# Coach delivery measurement: decode the browser's webm/ogg (PyAV bundles ffmpeg), pitch and loudness (Praat)
+av==19.0.2
+praat-parselmouth==0.4.7
+
 # Azure TTS
 azure-cognitiveservices-speech==1.44.0
 

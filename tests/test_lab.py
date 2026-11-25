@@ -282,4 +282,4 @@ def test_health_reports_version_model_and_integrations():
     assert data["status"] == "online" and data["version"] == "3.1.0"
     assert data["llm"]["model"] and "available" in data["llm"]
     assert data["whisper_model"].startswith("whisper")
-    assert set(data["integrations"]) == {"groq", "azure_tts", "google_oauth"}
+    assert set(data["integrations"]) == {"groq", "azure_tts", "google_oauth", "stt_provider", "nyra"}
