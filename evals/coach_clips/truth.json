@@ -1,0 +1,26 @@
+{
+  "1_clean.flac": {
+    "fillers": 0,
+    "repetitions": 0,
+    "emphasised": []
+  },
+  "3_planted.flac": {
+    "fillers": 5,
+    "repetitions": 2
+  },
+  "4_pauses.flac": {
+    "fillers": 0,
+    "repetitions": 0,
+    "long_pauses": 3
+  },
+  "5_emphasis.flac": {
+    "fillers": 0,
+    "repetitions": 0,
+    "emphasised": [
+      "not",
+      "early",
+      "now",
+      "grow"
+    ]
+  }
+}

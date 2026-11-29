@@ -36,7 +36,7 @@ def test_missing_alignment_falls_back_to_word_list_and_repeats():
     response = json.loads(json.dumps(FIXTURE))
     response["alignment"] = None
     parsed = speech_tokens.from_nyra(response)
-    assert [t["kind"] for t in parsed["tokens"]] == ["word", "repetition", "word", "filler", "word", "word", "word"]
+    assert [t["kind"] for t in parsed["tokens"]] == ["repetition", "word", "word", "filler", "word", "word", "word"]
     assert parsed["typed_by"] == "fallback"
 
 
@@ -47,8 +47,34 @@ def test_null_alignment_index_on_one_word_gives_mixed():
     assert parsed["tokens"][3]["kind"] == "filler" and parsed["typed_by"] == "mixed"
 
 
+def test_numbers_written_as_digits_are_not_self_corrections():
+    # Seen on a real clip: Nyra types "eleven" → "11" as a correction; the speaker corrected nothing.
+    response = {"verbatim": {"text": "in eleven minutes, I mean twelve", "words": [
+        {"word": " in", "start": 0, "end": 0.1, "alignment_index": 0},
+        {"word": " eleven", "start": 0.2, "end": 0.5, "alignment_index": 1},
+        {"word": " minutes,", "start": 0.6, "end": 0.9, "alignment_index": 2},
+        {"word": " Tuesday", "start": 1.0, "end": 1.3, "alignment_index": 3}]},
+        "alignment": [{"type": "match", "verbatim": "in", "intended": "in"},
+                      {"type": "correction", "verbatim": "eleven", "intended": "11"},
+                      {"type": "match", "verbatim": "minutes,", "intended": "minutes,"},
+                      {"type": "correction", "verbatim": "Tuesday", "intended": "Wednesday"}]}
+    kinds = [t["kind"] for t in speech_tokens.from_nyra(response)["tokens"]]
+    assert kinds == ["word", "word", "word", "correction"]
+
+
 def test_bracketed_filler_and_punctuation_are_normalised():
     assert speech_tokens.bare(" [UM]") == "um" and speech_tokens.bare(' "home."') == "home"
+
+
+def test_whisper_words_map_to_the_same_token_shape_with_fallback_kinds():
+    response = {"text": "So, um, we we grew.", "duration": 2.0, "words": [
+        {"word": "So,", "start": 0.0, "end": 0.2}, {"word": "um,", "start": 0.3, "end": 0.5},
+        {"word": "we", "start": 0.6, "end": 0.7}, {"word": "we", "start": 0.75, "end": 0.85},
+        {"word": "grew.", "start": 0.9, "end": 1.2}]}
+    parsed = speech_tokens.from_whisper(response)
+    assert [t["kind"] for t in parsed["tokens"]] == ["word", "filler", "repetition", "word", "word"]
+    assert parsed["typed_by"] == "fallback" and parsed["duration"] == 2.0
+    assert speech_timeline.build(parsed["tokens"], None, 2.0)["metrics"]["filler_count"] == 1
 
 
 def test_filler_spans_point_at_the_filler_in_the_text():

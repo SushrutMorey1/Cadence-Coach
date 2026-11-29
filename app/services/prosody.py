@@ -81,7 +81,7 @@ def measure(samples: np.ndarray, tokens: list, sample_rate: int = SAMPLE_RATE) -
     pitch = snd.to_pitch(time_step=0.01, pitch_floor=PITCH_FLOOR_HZ, pitch_ceiling=PITCH_CEILING_HZ)
     p_times, p_values = pitch.xs(), pitch.selected_array["frequency"]
 
-    raw = []
+    raw, movement = [], []
     for tok in tokens:
         start, end = tok["start"], max(tok["end"], tok["start"] + 0.02)
         in_word = (i_times >= start) & (i_times <= end)
@@ -90,6 +90,13 @@ def measure(samples: np.ndarray, tokens: list, sample_rate: int = SAMPLE_RATE) -
         voiced = p_values[(p_times >= start) & (p_times <= end) & (p_values > 0)]
         f0 = float(np.median(voiced)) if voiced.size >= MIN_VOICED_FRAMES else None
         raw.append((db, f0, end - start))
+        # pitch movement inside the word: a stressed word often carries a rise or a fall
+        if voiced.size >= 2 * MIN_VOICED_FRAMES:
+            third = max(1, voiced.size // 3)
+            movement.append((12 * math.log2(float(np.max(voiced)) / float(np.min(voiced))),
+                             12 * math.log2(float(np.median(voiced[-third:])) / float(np.median(voiced[:third])))))
+        else:
+            movement.append((None, None))
 
     words = [i for i, t in enumerate(tokens) if t["kind"] == "word"]
     base_db = _median([raw[i][0] for i in words])
@@ -121,6 +128,9 @@ def measure(samples: np.ndarray, tokens: list, sample_rate: int = SAMPLE_RATE) -
         out.append({
             "db": _r(db), "f0_hz": _r(f0), "loud_db": _r(loud[i]), "pitch_st": _r(semis[i]),
             "stretch": _r(stretch[i]), "emphasis": bool(emphasis), "emphasis_cues": cues,
+            # robust z against the speaker's ordinary words: the raw evidence the emphasis rule is built on
+            "z": {"loud": _r(z_loud[i]), "pitch": _r(z_pitch[i]), "long": _r(z_long[i])},
+            "pitch_range_st": _r(movement[i][0]), "pitch_rise_st": _r(movement[i][1]),
             "quiet": loud[i] is not None and loud[i] <= QUIET_DB,
         })
 

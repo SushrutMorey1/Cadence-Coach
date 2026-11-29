@@ -11,8 +11,9 @@ disfluencies the Coach cares about. `intended` is the fluent counterpart
 
 Nyra types disfluencies itself through its `alignment`. When it cannot
 (the alignment is null on very long or dense clips, or a word carries no
-alignment index), a small fallback marks fillers by word list and immediate
-repeats as repetitions, and records that it did so.
+alignment index), a small fallback marks fillers by word list and the
+EARLIER copy of an immediate repeat as the repetition (Nyra's and AMI's
+convention), and records that it did so.
 """
 
 import re
@@ -57,11 +58,15 @@ def from_nyra(response: dict) -> dict:
         if entry and entry.get("type") in _NYRA_TYPE_TO_KIND:
             kind = _NYRA_TYPE_TO_KIND[entry["type"]]
             intended = entry.get("intended")
+            if kind == "correction" and _is_number_formatting(raw, intended):
+                kind = "word"      # "eleven" → "11" is the fluent track writing digits, not a self-correction
             from_alignment += 1
         else:
             word = bare(raw)
-            kind = "filler" if word in FALLBACK_FILLERS else ("repetition" if word and word == previous else "word")
+            kind = "filler" if word in FALLBACK_FILLERS else "word"
             intended = None if kind != "word" else raw.strip()
+            if kind == "word" and word and word == previous and tokens and tokens[-1]["kind"] == "word":
+                tokens[-1]["kind"], tokens[-1]["intended"] = "repetition", None   # the earlier copy, as Nyra marks it
             from_fallback += 1
         tokens.append({
             "text": raw.strip(),
@@ -80,6 +85,33 @@ def from_nyra(response: dict) -> dict:
         "tokens": tokens,
         "typed_by": typed_by,
     }
+
+
+def _is_number_formatting(verbatim: str, intended: Optional[str]) -> bool:
+    """True when the intended side is the same number in digits ('forty.' → '40.', 'ten' → '10')."""
+    said, written = bare(verbatim), bare(intended or "")
+    return bool(written) and any(ch.isdigit() for ch in written) and not any(ch.isdigit() for ch in said) \
+        and said.replace("-", "").isalpha()
+
+
+def from_whisper(response: dict) -> dict:
+    """
+    Whisper's verbose_json with word timestamps → the same shape as from_nyra. Whisper types nothing,
+    so every kind comes from the fallback (filler word list, immediate repeats): `typed_by` "fallback".
+    """
+    tokens, previous = [], None
+    for w in response.get("words") or []:
+        raw = (w.get("word") or "").strip()
+        word = bare(raw)
+        kind = "filler" if word in FALLBACK_FILLERS else "word"
+        if kind == "word" and word and word == previous and tokens and tokens[-1]["kind"] == "word":
+            tokens[-1]["kind"], tokens[-1]["intended"] = "repetition", None      # the earlier copy, as Nyra marks it
+        tokens.append({"text": raw, "start": float(w.get("start") or 0.0), "end": float(w.get("end") or 0.0),
+                       "kind": kind, "intended": raw if kind == "word" else None})
+        previous = word
+    return {"text": (response.get("text") or "").strip(), "intended_text": None,
+            "duration": response.get("duration"), "language": response.get("language"),
+            "tokens": tokens, "typed_by": "fallback"}
 
 
 def char_spans(text: str, tokens: list, kinds=("filler",)) -> list:
