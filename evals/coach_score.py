@@ -167,6 +167,130 @@ def cmd_score(args) -> int:
     return 0
 
 
+# ── pauses from the audio itself ────────────────────────────────────
+# AMI's aligner stretches words across real silences (checked 26 Nov: 36 of 39 "extra" pauses in one clip
+# were quiet audio inside an AMI word), so AMI's word gaps miss pauses. This reference comes from the audio:
+# a pause is >= LONG_PAUSE_SEC where the level stays DROP_DB below the speaker's speech level.
+
+FRAME_SEC, WIN_SEC = 0.01, 0.025
+BLIP_SEC = 0.05                     # louder runs shorter than this do not break a silence (clicks, breath onsets)
+DROP_CANDIDATES = tuple(range(8, 41, 2))
+AMI_PAUSE_RECALL = 0.95
+
+
+def level_db(samples, sr: int = 16_000):
+    """Frame levels in dB, one per FRAME_SEC (RMS over WIN_SEC)."""
+    import numpy as np
+
+    hop, win = int(FRAME_SEC * sr), int(WIN_SEC * sr)
+    n = max(0, (len(samples) - win) // hop + 1)
+    if not n:
+        return np.zeros(0)
+    idx = np.arange(win)[None, :] + hop * np.arange(n)[:, None]
+    rms = np.sqrt(np.mean(samples[idx].astype(np.float64) ** 2, axis=1))
+    return 20 * np.log10(np.maximum(rms, 1e-7))
+
+
+def speech_level(levels, tokens) -> float:
+    """Median frame level inside the reference words: the speaker's own speaking level."""
+    import numpy as np
+
+    vals = [levels[int(t["start"] / FRAME_SEC): int(t["end"] / FRAME_SEC)] for t in tokens
+            if t["kind"] in ("word", "repetition", "filler") and t["end"] > t["start"]]
+    vals = [v for v in vals if len(v)]
+    return float(np.median(np.concatenate(vals))) if vals else float("nan")
+
+
+def acoustic_pauses(levels, threshold_db: float, span: tuple, min_len: float = LONG_PAUSE_SEC) -> list:
+    """Silences >= min_len (level below threshold, blips under BLIP_SEC ignored) inside span = (first word start, last word end)."""
+    quiet = [lv < threshold_db for lv in levels]
+    # fill short loud blips inside quiet stretches
+    blip = int(BLIP_SEC / FRAME_SEC)
+    i = 0
+    while i < len(quiet):
+        if not quiet[i]:
+            j = i
+            while j < len(quiet) and not quiet[j]:
+                j += 1
+            if j - i < blip and i > 0 and j < len(quiet):
+                for k in range(i, j):
+                    quiet[k] = True
+            i = j
+        else:
+            i += 1
+    out, i = [], 0
+    while i < len(quiet):
+        if quiet[i]:
+            j = i
+            while j < len(quiet) and quiet[j]:
+                j += 1
+            start, end = i * FRAME_SEC + WIN_SEC / 2, j * FRAME_SEC + WIN_SEC / 2
+            start, end = max(start, span[0]), min(end, span[1])
+            if end - start >= min_len:
+                out.append((round(start, 2), round(end, 2)))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def cmd_pauses(args) -> int:
+    """Build the audio-based pause reference, check it recovers AMI's own pauses, then score both models."""
+    from app.services.prosody import decode_audio
+
+    folder = DATA / "ami"
+    clips = []
+    for ref_path in sorted(folder.glob("*.ref.json")):
+        ref = json.loads(ref_path.read_text(encoding="utf-8"))
+        audio = folder / (ref_path.name[: -len(".ref.json")] + ".wav")
+        levels = level_db(decode_audio(audio.read_bytes()))
+        spoken = [t for t in ref["tokens"] if t["kind"] not in ("interruption",) and t["end"] > t["start"]]
+        span = (spoken[0]["start"], spoken[-1]["end"])
+        clips.append((audio, ref, levels, speech_level(levels, ref["tokens"]), span))
+
+    # 1. the margin: strictest drop that still recovers >= AMI_PAUSE_RECALL of AMI's labelled pauses
+    print("Margin below the speaker's speech level -> share of AMI's labelled pauses recovered, silences found:")
+    chosen = None
+    for drop in DROP_CANDIDATES:
+        tp = labelled = found = 0
+        for _, ref, levels, lvl, span in clips:
+            ami = pauses(ref["tokens"])
+            mine = acoustic_pauses(levels, lvl - drop, span)
+            m = match(ami, mine, same=_overlap_half)
+            tp, labelled, found = tp + m["tp"], labelled + len(ami), found + len(mine)
+        recall = tp / labelled if labelled else 0
+        print(f"  {drop:>2} dB: {recall:.0%} of {labelled} AMI pauses, {found} silences")
+        if recall >= AMI_PAUSE_RECALL:
+            chosen = drop
+    if chosen is None:
+        print(f"No margin recovers {AMI_PAUSE_RECALL:.0%} of AMI's pauses; check the audio.")
+        return 1
+    print(f"\nChosen: {chosen} dB below the speaker's level (the strictest that recovers "
+          f">= {AMI_PAUSE_RECALL:.0%} of AMI's pauses; fixed before scoring any model).\n")
+
+    # 2. score the models against it
+    print(f"{'source':10} {'clip':18} {'reference':>9} {'found':>6} {'extra':>6}")
+    for source in ("whisper", "nyra-live"):
+        tot = {"tp": 0, "fp": 0, "fn": 0}
+        for audio, ref, levels, lvl, span in clips:
+            result = coach_stt.analyse(source, audio)
+            if result is None:
+                continue
+            reference = acoustic_pauses(levels, lvl - chosen, span)
+            hyp = [p for p in pauses(result[0]["tokens"]) if p[1] > span[0] and p[0] < span[1]]
+            m = match(reference, hyp, same=_overlap_half)
+            for k in tot:
+                tot[k] += m[k]
+            print(f"{source:10} {audio.stem:18} {len(reference):>9} {m['tp']:>6} {m['fp']:>6}")
+        p, r, f = prf(tot["tp"], tot["fp"], tot["fn"])
+        fmt = lambda v: "  -  " if v is None else f"{v:.2f}"   # noqa: E731
+        print(f"{source:10} {'TOTAL':18} precision {fmt(p)}  recall {fmt(r)}  F1 {fmt(f)}   "
+              f"(reference {tot['tp'] + tot['fn']}, found {tot['tp']}, extra {tot['fp']})\n")
+    print("A pause = at least 0.7 s quieter than the threshold. Other speakers heard on the headset can fill\n"
+          "a silence, so the reference may miss a few real pauses; it does not invent them.")
+    return 0
+
+
 # ── StressTest: emphasis ────────────────────────────────────────────
 
 def emphasis_samples(source: str) -> list:
@@ -351,8 +475,10 @@ def main() -> int:
         p.add_argument("--source", choices=("whisper", "nyra-live"), default="whisper")
     sub.choices["score"].add_argument("--details", action="store_true", help="list the missed and extra events")
     sub.add_parser("label-emphasis")
+    sub.add_parser("pauses", help="pause reference from the audio's silences; score both models on it")
     args = parser.parse_args()
-    return {"score": cmd_score, "emphasis": cmd_emphasis, "label-emphasis": cmd_label_emphasis}[args.command](args)
+    return {"score": cmd_score, "emphasis": cmd_emphasis, "label-emphasis": cmd_label_emphasis,
+            "pauses": cmd_pauses}[args.command](args)
 
 
 if __name__ == "__main__":

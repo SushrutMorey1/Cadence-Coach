@@ -100,6 +100,25 @@ def test_score_clip_end_to_end():
     assert s["filler"]["tp"] == 1 and s["pause"]["tp"] == 1 and s["repetition"]["fn"] == 0
 
 
+def test_acoustic_pauses_find_real_silence_and_ignore_blips():
+    import numpy as np
+    sr = 16_000
+    speech = 0.2 * np.sin(2 * np.pi * 200 * np.arange(sr) / sr)          # 1 s of "speech"
+    silence = np.zeros(sr)                                                  # 1 s of silence
+    click = np.zeros(sr)
+    click[8000:8320] = 0.2                                                  # a 20 ms click inside it
+    audio = np.concatenate([speech, silence, speech, click, speech, 0.2 * speech[: sr // 3]]).astype(np.float32)
+    levels = coach_score.level_db(audio, sr)
+    words = [{"start": 0.0, "end": 1.0, "kind": "word"}, {"start": 2.0, "end": 3.0, "kind": "word"},
+             {"start": 4.0, "end": 5.0, "kind": "word"}]
+    lvl = coach_score.speech_level(levels, words)
+    found = coach_score.acoustic_pauses(levels, lvl - 20, span=(0.0, 5.33))
+    assert len(found) == 2                                                  # the click did not split the second silence
+    assert found[0] == pytest.approx((1.0, 2.0), abs=0.05) and found[1] == pytest.approx((3.0, 4.0), abs=0.05)
+    # the quieter last third (-14 dB) is speech, not a pause, at a 20 dB margin; and it is too short anyway
+    assert all(p[0] < 5.0 for p in found)
+
+
 def test_emphasis_rule_weights_and_loudness_floor():
     params = {"w_loud": 1.0, "w_pitch": 0.5, "w_long": 0.0, "threshold": 2.0, "min_loud_db": 0.0}
     assert coach_score.predict({"z": {"loud": 1.5, "pitch": 1.2, "long": 9}, "loud_db": 3.0}, params)

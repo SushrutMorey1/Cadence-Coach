@@ -12,6 +12,7 @@ still open. Numbers are measured unless marked *inferred*. Built by the owner wi
 | Which speech-to-text catches fillers? | **CrisperWhisper 2.0** (Nyra API): 50 of 52 human-labelled um/uh on real meeting speech (recall 0.96, F1 0.88). Whisper large-v3: 32 of 52 (recall 0.62, F1 0.71). |
 | Cut-off words ("th- Thursday")? | CrisperWhisper finds some (F1 0.50). Whisper cannot produce them at all. |
 | Repeats ("I I", "I hate I hate")? | CrisperWhisper F1 0.63, Whisper 0.56. |
+| Long pauses (≥ 0.7 s, reference built from the audio's silences) | CrisperWhisper finds 95% (F1 0.81); Whisper 24% (F1 0.38). |
 | Speed, 3-minute recording | Whisper 3.5–4.2 s. CrisperWhisper 15–22 s (one run per clip, from India). |
 | Word-level emphasis on read speech | WavLM features + logistic regression F1 **0.88**; acoustic-only models 0.77; hand rule 0.67; the app's old rule 0.41. |
 | Word-level emphasis on real conversation | **Not reliable yet.** Best precision 0.34 on random words against a 0.22 base rate; 0.42 on the words a second listening pass agreed on. Not shipped. |
@@ -119,6 +120,27 @@ Same 12 minutes, same human labels. Precision / recall / F1.
   against 136, because it also transcribed another person audible on that headset.
 - **Speed:** a 3-minute clip took 3.5–4.2 s on Whisper and 14.8–22.0 s on CrisperWhisper. One run each;
   indicative, not a benchmark.
+
+### 6.1 Pauses, re-scored against the audio's real silences (2 Dec)
+
+AMI's word gaps miss pauses, so the pause reference was rebuilt from the audio: a pause is at least
+0.7 s during which the level stays a fixed margin below the speaker's own speech level (short blips
+under 50 ms ignored), within their speaking span. The margin was fixed **before scoring any model**: the
+strictest that still recovers ≥ 95% of AMI's own labelled pauses (AMI's gaps are trustworthy where they
+exist; its errors are missing pauses). That gave **12 dB**, which recovered 98% of AMI's 49 pauses and
+found **111** silences in total.
+
+| | Precision | Recall | F1 |
+|---|---|---|---|
+| Whisper large-v3 | 0.90 | **0.24** | 0.38 |
+| **CrisperWhisper 2.0** | 0.71 | **0.95** | **0.81** |
+
+- Whisper finds a quarter of the real pauses: its word timings run words into the silence after them.
+- CrisperWhisper finds 95%. Its 42 "extra" pauses have a median level 20 dB below speech (quieter than
+  the reference's own cut), so most are quiet gaps that a breath or short sound split in the reference.
+  10 of them fall where the speaker is silent and another person on the headset is talking: real pauses
+  a loudness-based reference cannot see. Its precision of 0.71 is therefore a lower bound.
+- The reference was not tuned after seeing these scores.
 
 Two reference bugs were found and fixed on the way: repeats now include phrases ("I hate I hate"), and
 the earlier copy of a repeat is the one marked, as AMI and Nyra do.
@@ -296,6 +318,7 @@ on random conversational words. Pretrained features were the last option tried f
 | 28 Nov | Word-level emphasis (not phrase-level) | stress on a different word changes meaning |
 | 29 Nov | Emphasis not shipped | precision 0.34 on random conversational words |
 | 29 Nov | Pretrained features (WavLM) as the last option for now | read speech 0.77 → 0.88 F1; conversation unchanged (0.43 F1) |
+| 2 Dec | Pause reference from the audio, margin fixed before scoring | AMI's word gaps miss more than half of the real pauses |
 | 29 Nov | Second listening pass, first answers kept | the owner was unsure of the first labels; it also measures label consistency |
 
 ## 9. Open items
@@ -303,7 +326,7 @@ on random conversational words. Pretrained features were the last option tried f
 1. **Ship the reliable part:** turn on `STT_PROVIDER=nyra` once the speed trade-off (15–22 s vs ~4 s
    per 3-minute recording) is accepted, and pass fillers, cut-offs and repeats to the coach. The
    prompt change needs a blind A/B test.
-2. **Pause reference** built from the audio's real silences, then re-score pauses.
+2. ~~Pause reference~~: done (6.1), CrisperWhisper 0.95 recall against Whisper 0.24.
 3. ~~Label ceiling for emphasis~~: measured (7.7), self-agreement kappa 0.48. Next would be a second
    listener, with labels taken where listeners agree.
 4. ~~Pretrained speech features~~: tried (WavLM, 7.6). A large gain on read speech, none on conversation.
@@ -318,6 +341,7 @@ python -m evals.coach_data fetch                                     # AMI excer
 python -m evals.coach_stt transcribe --live --clips evals/out/coach_data/ami          # Nyra, billed (prints cost first without --yes)
 GROQ_API_KEY=... python -m evals.coach_stt transcribe --source whisper --clips evals/out/coach_data/ami
 python -m evals.coach_score score --source nyra-live                 # position-matched scores
+python -m evals.coach_score pauses                                   # pause reference from the audio; both models
 python -m evals.coach_score emphasis --source nyra-live              # learn on train half, grade on test half
 python -m evals.coach_listen prepare-random                          # blind listening batches
 python -m evals.coach_emphasis_model                                 # models on read speech
