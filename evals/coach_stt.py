@@ -56,7 +56,11 @@ def clips(folder: Path) -> list:
 
 
 def source_name(args) -> str:
-    return "whisper" if args.source == "whisper" else ("nyra-live" if args.live else "nyra-test")
+    if args.source == "whisper":
+        return "whisper"
+    base = "nyra-live" if args.live else "nyra-test"
+    piece = getattr(args, "pieces", 0) or 0
+    return f"{base}-pieces{int(piece)}" if piece > 0 else base
 
 
 def cache_path(source: str, clip: Path) -> Path:
@@ -121,7 +125,11 @@ def cmd_transcribe(args) -> int:
             if not args.yes:
                 print("Nothing sent. Add --yes to transcribe these clips with the live (billed) key.")
                 return 0
-        call = lambda c: stt_nyra.transcribe(c.read_bytes(), c.name, args.language, api_key=key)  # noqa: E731
+        if args.pieces:
+            call = lambda c: stt_nyra.transcribe_pieces(c.read_bytes(), c.name, args.language,  # noqa: E731
+                                                        piece_sec=args.pieces, api_key=key)
+        else:
+            call = lambda c: stt_nyra.transcribe(c.read_bytes(), c.name, args.language, api_key=key)  # noqa: E731
 
     spent = 0.0
     for clip in todo:
@@ -279,6 +287,8 @@ def main() -> int:
         if name != "compare":
             p.add_argument("--source", choices=("nyra", "whisper"), default="nyra")
             p.add_argument("--live", action="store_true", help="Nyra's billed key and its cache (default: test key)")
+            p.add_argument("--pieces", type=float, default=0,
+                           help="Nyra only: cut at quiet moments into pieces of about this many seconds, sent in parallel")
     sub.choices["transcribe"].add_argument("--yes", action="store_true", help="really spend (Nyra with --live)")
     sub.choices["transcribe"].add_argument("--language", default="en")
     sub.choices["timeline"].add_argument("--show", action="store_true", help="print each rendered timeline")

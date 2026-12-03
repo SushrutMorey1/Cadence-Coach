@@ -13,11 +13,11 @@ still open. Numbers are measured unless marked *inferred*. Built by the owner wi
 | Cut-off words ("th- Thursday")? | CrisperWhisper finds some (F1 0.50). Whisper cannot produce them at all. |
 | Repeats ("I I", "I hate I hate")? | CrisperWhisper F1 0.63, Whisper 0.56. |
 | Long pauses (≥ 0.7 s, reference built from the audio's silences) | CrisperWhisper finds 95% (F1 0.81); Whisper 24% (F1 0.38). |
-| Speed, 3-minute recording | Whisper 3.5–4.2 s. CrisperWhisper 15–22 s (one run per clip, from India). |
+| Speed, 3-minute recording | Whisper 3.5–4.2 s. CrisperWhisper 15–22 s as WAV, **~12 s as FLAC** (whole file; splitting into parallel pieces gave no worthwhile gain). |
 | Word-level emphasis on read speech | WavLM features + logistic regression F1 **0.88**; acoustic-only models 0.77; hand rule 0.67; the app's old rule 0.41. |
 | Word-level emphasis on real conversation | **Not reliable yet.** Best precision 0.34 on random words against a 0.22 base rate; 0.42 on the words a second listening pass agreed on. Not shipped. |
 | How consistent are human stress labels on conversation? | Moderate: the same listener agreed with themselves on 78% of "stressed or not" calls (Cohen's kappa 0.48). |
-| Total spent | About $0.47 on Nyra (6 own clips $0.037, 12 min of meetings ~$0.18, 218 short sentences ~$0.26). Whisper runs were free (Groq). |
+| Total spent | About $1.0 on Nyra: 6 own clips $0.037, 12 min of meetings ~$0.18, 218 short sentences ~$0.26, meetings split into pieces $0.18, three latency runs ~$0.40. Whisper runs were free (Groq). Check against the Nyra dashboard. |
 
 ---
 
@@ -66,7 +66,21 @@ Committed in `69f315c`; further evaluation tooling on top of it.
 - `app/services/speech_timeline.py`: everything on one timeline, plus a compact annotated text for
   the coach, e.g. `[0:04.2] So [FILLER um] we grew revenue [PAUSE 1.4s] by forty percent.`
 - `STT_PROVIDER` switch: **the app still defaults to Whisper.** `STT_PROVIDER=nyra` turns the new path on.
-- The coach prompt does **not** read the timeline yet. That is a prompt change and needs a blind A/B test.
+
+Added 2–3 Dec, for putting the timeline into the Coach (not yet the default):
+- **Validated signals only:** the text the coach receives carries fillers, repeats, cut-offs, false starts,
+  corrections, pauses and pace. Emphasis, "quiet word" marks and the voice summary are left out, because
+  none of them is validated on conversation (section 7).
+- **Coach prompt v2** (`COACH_PROMPT=v2`, default v1): identical to v1 except the paragraph about the measured
+  data. It receives the timeline, is told loudness, pitch and emphasis were NOT measured, and must cite only
+  numbers that appear in the data.
+- **Upload:** the whole recording in one request; WAV re-encoded as lossless FLAC (6.2). Splitting into
+  parallel pieces at quiet moments is implemented (`NYRA_PIECE_SEC`) but off by default.
+- **Blind A/B harness** (`evals/coach_ab.py`): today's Coach (Whisper + v1) against the new one (CrisperWhisper
+  timeline + v2), generated fresh in the same run, on the owner's 6 recordings and the 4 AMI clips, reported
+  separately and combined. It has an automatic fact check (are the numbers the coach cites present in the data
+  it was given, and how far is that data from the human/audio reference) and writes blind files for a Fable
+  judge agent (`.claude/agents/coach-judge.md`) and for the owner.
 
 ## 4. A first trial on the owner's recordings, and why it stopped there
 
@@ -147,7 +161,54 @@ the earlier copy of a repeat is the one marked, as AMI and Nyra do.
 
 **Claim that holds:** *On independent, human-labelled meeting speech, CrisperWhisper caught 96% of
 fillers against Whisper's 62%, and was the only one to detect cut-off words.* The sample is small
-(12 minutes, 4 speakers, 52 fillers) and CrisperWhisper is 4–5× slower.
+(12 minutes, 4 speakers, 52 fillers). On speed see 6.2: about 3× slower than Whisper once sent as FLAC.
+
+### 6.2 Speed: split into parallel pieces, or send the whole file? (2–3 Dec)
+
+Sent whole as WAV, a 3-minute clip took 15–22 s on CrisperWhisper against ~4 s on Whisper. The idea:
+cut the recording at quiet moments into pieces, send them at the same time, and stitch the timelines.
+
+**Step 1: 45 s pieces as WAV, 4 AMI clips, one run each.** No gain: 16.5–24.2 s split against
+14.8–22.0 s whole. Accuracy was unchanged (fillers F1 0.88 → 0.87, pauses 0.81 → 0.82, repeats 0.63 → 0.63;
+cut-offs 6 → 4 of 16, a tiny sample).
+
+**Step 2: is the cost in Nyra or in the upload?** With the free test key (a dummy transcript, no real
+transcription), a 45 s piece:
+
+| Format | Upload | Sent alone | 4 sent at once (total) |
+|---|---|---|---|
+| WAV | 1.44 MB | 6.7–12.9 s | 7.1 s |
+| FLAC (lossless) | 0.31 MB | 4.7 s | 6.0 s |
+| Opus (lossy) | 0.32 MB | 4.2–4.5 s | 5.0 s |
+
+Parallel requests are not queued: four at once take about as long as one, as Nyra's documentation
+implies (a rate limit of 600 requests a minute, no published concurrency limit). Every request has a floor
+of ~4–5 s before any transcription (round trip from India plus fixed overhead). WAV's size adds to it.
+The splitter was changed to send FLAC; Opus was not used because it is lossy.
+
+**Step 3: one 3-minute clip (ES2004a_B), three ways, three runs with a rotating order, FLAC throughout:**
+
+| Setting | Wait (3 runs) | Mean | Fillers (12 labelled) | Pauses (26 in the audio) |
+|---|---|---|---|---|
+| **Whole file** | 13.3 / 12.2 / 11.8 s | **12.4 s** | 12 every run | 25 every run |
+| 45 s pieces (4) | 17.5 / 15.6 / 14.3 s | 15.8 s | 12 | 26 |
+| 15 s pieces (11) | 11.8* / 11.4 / 10.0 s | ~10.7 s | **11 in every run** | 26 |
+
+\*The first 15 s run sent at most 6 pieces at a time (two rounds); the cap was then raised to 16.
+
+- **The biggest gain was FLAC, not splitting:** the same clip took 19.5 s whole as WAV (26 Nov) and
+  ~12 s whole as FLAC.
+- 15 s pieces saved ~2 s but lost one filler in every run, most likely cut at a piece boundary.
+  45 s pieces were slower, because the wait is set by the slowest piece.
+- Each 15 s piece took 3.5–8.5 s at Nyra, close to the ~4–5 s floor. The parallel runs add ~3 s on the
+  laptop beyond the slowest piece; local decoding, cutting and FLAC encoding take ~1 s of that, the rest
+  is likely connection set-up for 11 requests on 2 CPU cores *(inferred)*.
+
+**Decision (3 Dec):** send the whole recording as one request by default; uncompressed WAV is re-encoded
+as FLAC, compressed formats (the browser's webm/opus) go as they are (`NYRA_PIECE_SEC=0`; splitting stays
+available). Finer splitting cannot reach a drastic drop because of the per-request floor. The route to one
+is to transcribe while the user is still speaking, so only the last short piece is left after they stop
+*(to be built and measured, with the same boundary check)*.
 
 ## 7. Emphasis
 
@@ -318,14 +379,17 @@ on random conversational words. Pretrained features were the last option tried f
 | 28 Nov | Word-level emphasis (not phrase-level) | stress on a different word changes meaning |
 | 29 Nov | Emphasis not shipped | precision 0.34 on random conversational words |
 | 29 Nov | Pretrained features (WavLM) as the last option for now | read speech 0.77 → 0.88 F1; conversation unchanged (0.43 F1) |
+| 2 Dec | Split long recordings into parallel pieces (45 s), test 12–15 s later | cut the 15–22 s wait |
+| 3 Dec | Whole file as FLAC by default; no splitting | FLAC cut the wait to ~12 s; 15 s pieces saved ~2 s but lost a filler every run |
 | 2 Dec | Pause reference from the audio, margin fixed before scoring | AMI's word gaps miss more than half of the real pauses |
 | 29 Nov | Second listening pass, first answers kept | the owner was unsure of the first labels; it also measures label consistency |
 
 ## 9. Open items
 
-1. **Ship the reliable part:** turn on `STT_PROVIDER=nyra` once the speed trade-off (15–22 s vs ~4 s
-   per 3-minute recording) is accepted, and pass fillers, cut-offs and repeats to the coach. The
-   prompt change needs a blind A/B test.
+1. **Ship the reliable part:** run the blind A/B (built, waiting to be run); if v2 wins, turn on
+   `STT_PROVIDER=nyra` and `COACH_PROMPT=v2`. Speed is now ~12 s against ~4 s for a 3-minute recording.
+6. **Transcribe while the user is speaking**, so only the last short piece is left when they stop; measure the
+   wait and check fillers and pauses at piece boundaries, as in 6.2.
 2. ~~Pause reference~~: done (6.1), CrisperWhisper 0.95 recall against Whisper 0.24.
 3. ~~Label ceiling for emphasis~~: measured (7.7), self-agreement kappa 0.48. Next would be a second
    listener, with labels taken where listeners agree.
@@ -342,6 +406,7 @@ python -m evals.coach_stt transcribe --live --clips evals/out/coach_data/ami    
 GROQ_API_KEY=... python -m evals.coach_stt transcribe --source whisper --clips evals/out/coach_data/ami
 python -m evals.coach_score score --source nyra-live                 # position-matched scores
 python -m evals.coach_score pauses                                   # pause reference from the audio; both models
+python -m evals.coach_latency --yes                                  # whole vs 45 s vs 15 s pieces (billed, ~$0.13)
 python -m evals.coach_score emphasis --source nyra-live              # learn on train half, grade on test half
 python -m evals.coach_listen prepare-random                          # blind listening batches
 python -m evals.coach_emphasis_model                                 # models on read speech

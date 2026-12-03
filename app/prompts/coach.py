@@ -182,3 +182,63 @@ coach_prompt = ChatPromptTemplate.from_messages(
         ("human", COACH_HUMAN_PROMPT),
     ]
 )
+
+
+# ──────────────────────────────────────────────
+# V2: the measured timeline (Nyra / CrisperWhisper path)
+# ──────────────────────────────────────────────
+# Only the paragraph about speech_metrics changes, so a blind A/B against v1 measures the timeline and
+# nothing else. Signals passed are the ones validated against human labels (docs/COACH_EVAL.md):
+# fillers, repeats, cut-offs, false starts, corrections, pauses, pace. Emphasis is not.
+
+_V1_METRICS_PARAGRAPH = COACH_SYSTEM_PROMPT[COACH_SYSTEM_PROMPT.index("- `speech_metrics` (optional)"):
+                                            COACH_SYSTEM_PROMPT.index("\n\n## WHAT TO ANALYSE")]
+_V2_METRICS_PARAGRAPH = (
+    "- `speech_metrics` (optional): delivery facts MEASURED from the speaker's recording: summary numbers, then a "
+    "timeline of the recording in which every filler [FILLER um], repeat [REPEAT x], cut-off word [CUTOFF x], false "
+    "start [FALSE START x], self-correction [CORRECTED x→y] and silence of 0.5 s or more [PAUSE n s] sits at its "
+    "time [m:ss.s], and a line whose pace stands out ends with {{fast n wpm}} or {{slow n wpm}}. They are facts, not "
+    "opinions, and the only measurements you have: loudness, pitch and emphasis were NOT measured, so judge "
+    "voice_modulation and emphasis_and_delivery from the text alone and never state a measured value for them. When "
+    "present: quote numbers and timestamps in pacing_and_rhythm and delivery_notes (for example \"at 0:41 the pace "
+    "rose to 205 wpm\", \"3 fillers in the first 20 s\"); say where hesitations cluster; if the filler rate is 3% or "
+    "more, one of top_3_actions must name the filler words (\"Replace the 7 'um' with a silent beat\"); if pace is "
+    "outside 120-170 wpm or there are 3+ long pauses, one action must give a concrete drill; fill delivery_notes with "
+    "1-2 sentences tying the measured moments to the content. Cite only numbers that appear in the data. When it says "
+    "no audio was provided, never invent measurements: coach pacing from sentence structure alone and leave "
+    "delivery_notes as \"\"."
+)
+COACH_SYSTEM_PROMPT_V2 = COACH_SYSTEM_PROMPT.replace(_V1_METRICS_PARAGRAPH, _V2_METRICS_PARAGRAPH)
+assert COACH_SYSTEM_PROMPT_V2 != COACH_SYSTEM_PROMPT, "v2 paragraph replacement did not apply"
+
+TIMELINE_MAX_CHARS = 6000     # 3 min of dense meeting speech rendered to ~4,300 characters (~1,100 tokens)
+
+
+def describe_speech_metrics_v2(metrics) -> str:
+    """v1's summary facts, plus cut-off and false-start counts and the measured timeline when present."""
+    base = describe_speech_metrics(metrics)
+    if base == NO_AUDIO_NOTE or not isinstance(metrics, dict):
+        return base
+    extra = []
+    kinds = metrics.get("disfluencies") or {}
+    named = {"cutoff": "cut-off words", "disfluent": "false starts", "correction": "self-corrections"}
+    counted = [f"{int(kinds[k])} {v}" for k, v in named.items() if kinds.get(k)]
+    if counted:
+        extra.append("- Other disfluencies: " + ", ".join(counted))
+    timeline = str(metrics.get("timeline_text") or "").strip()
+    if timeline:
+        extra.append("\nTimeline of the recording (measured):\n" + timeline[:TIMELINE_MAX_CHARS])
+    return base + ("\n" + "\n".join(extra) if extra else "")
+
+
+coach_prompt_v2 = ChatPromptTemplate.from_messages(
+    [
+        ("system", COACH_SYSTEM_PROMPT_V2),
+        ("human", COACH_HUMAN_PROMPT),
+    ]
+)
+
+
+def coach_prompt_for(version: str):
+    """(prompt template, metrics describer) for COACH_PROMPT = v1 | v2."""
+    return (coach_prompt_v2, describe_speech_metrics_v2) if version == "v2" else (coach_prompt, describe_speech_metrics)

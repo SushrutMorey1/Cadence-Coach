@@ -260,14 +260,98 @@ def test_emphasis_and_fast_line_render():
     measured = {"words": [{"emphasis": i == 3, "loud_db": 6.2 if i == 3 else 0.0, "pitch_st": 3.1 if i == 3 else 0.0,
                            "quiet": False} for i in range(8)], "summary": None}
     tl = speech_timeline.build(tokens, measured, duration=1.6)
-    text = speech_timeline.render_text(tl)
-    assert "*w3*(+6dB +3st)" in text and "{fast" in text      # 8 words in 1.55 s ≈ 310 wpm
+    full = speech_timeline.render_text(tl, validated_only=False)
+    assert "*w3*(+6dB +3st)" in full and "{fast" in full      # 8 words in 1.55 s ≈ 310 wpm
+    # what the coach receives: emphasis is not validated on conversation, so it is left out
+    coach = speech_timeline.render_text(tl)
+    assert "*w3*" not in coach and "w3" in coach and "{fast" in coach and "emphasised" not in coach
 
 
 def test_long_speech_splits_into_lines_at_sentence_ends():
     tokens = [_tok("One.", 0, 0.3), _tok("Two", 0.4, 0.6), _tok("three.", 0.7, 0.9)]
     lines = speech_timeline.build(tokens)["lines"]
     assert [ln["text"] for ln in lines] == ["One.", "Two three."]
+
+
+# ── long recordings in parallel pieces ──────────────────────────────
+
+def test_cut_points_land_in_the_quiet_moments():
+    sr = 16_000
+    rng = np.random.default_rng(0)
+    speech = lambda sec: 0.2 * rng.standard_normal(int(sec * sr))      # noqa: E731
+    gap = lambda sec: np.zeros(int(sec * sr))                           # noqa: E731
+    # 20 s speech, 0.6 s silence at 20.0–20.6, 19.4 s speech, 0.6 s silence at 40.0–40.6, 20 s speech
+    audio = np.concatenate([speech(20), gap(0.6), speech(19.4), gap(0.6), speech(20)]).astype(np.float32)
+    cuts = stt_nyra.cut_points(audio, sr, piece_sec=20)
+    assert len(cuts) == 2
+    assert 20.0 <= cuts[0] <= 20.6 and 40.0 <= cuts[1] <= 40.6
+
+
+def test_short_recordings_are_not_cut():
+    assert stt_nyra.cut_points(np.zeros(16_000 * 25, dtype=np.float32), 16_000, piece_sec=20) == []
+
+
+def test_stitch_shifts_times_and_renumbers_alignment():
+    half = json.loads(json.dumps(FIXTURE))
+    body = stt_nyra.stitch([half, json.loads(json.dumps(FIXTURE))], [0.0, 10.0], 12.0)
+    words = body["verbatim"]["words"]
+    assert len(words) == 14 and words[7]["start"] == pytest.approx(10.03)
+    assert words[7]["alignment_index"] == 7 and len(body["alignment"]) == 14
+    parsed = speech_tokens.from_nyra(body)
+    assert [t["kind"] for t in parsed["tokens"]].count("filler") == 2 and parsed["typed_by"] == "nyra"
+    assert body["verbatim"]["text"] == "I I want um to go home. I I want um to go home."
+
+
+def test_pieces_are_sent_in_parallel_and_stitched(monkeypatch):
+    calls = []
+
+    def fake(data, name, language, **kw):
+        calls.append(name)
+        return {**json.loads(json.dumps(FIXTURE)), "_meta": {"request_id": name, "cost_usd": "0.001", "seconds": 1.0}}
+    monkeypatch.setattr(stt_nyra, "transcribe", fake)
+    sr = 16_000
+    rng = np.random.default_rng(1)
+    audio = np.concatenate([0.2 * rng.standard_normal(sr * 20), np.zeros(sr // 2),
+                            0.2 * rng.standard_normal(sr * 20)]).astype(np.float32)
+    body = stt_nyra.transcribe_pieces(_wav_bytes(audio), "talk.webm", "en", piece_sec=15, api_key="nl_test_x")
+    assert body["_meta"]["pieces"] == len(calls) >= 2
+    assert sorted(calls)[0] == "talk_part1.flac" and body["_meta"]["cost_usd"] == f"{0.001 * len(calls):.6f}"
+
+
+# ── coach prompt v2 (reads the timeline) ────────────────────────────
+
+def test_v2_prompt_differs_from_v1_only_in_the_metrics_paragraph():
+    from app.prompts import coach as c
+    assert c.COACH_SYSTEM_PROMPT.replace(c._V1_METRICS_PARAGRAPH, "X") == \
+        c.COACH_SYSTEM_PROMPT_V2.replace(c._V2_METRICS_PARAGRAPH, "X")
+    assert "NOT measured" in c.COACH_SYSTEM_PROMPT_V2 and "NOT measured" not in c.COACH_SYSTEM_PROMPT
+
+
+def test_v2_receives_the_timeline_and_v1_does_not():
+    from app.prompts import coach as c
+    metrics = {"wpm": 150, "wpm_rating": "optimal", "filler_count": 2, "filler_rate_pct": 2.0,
+               "disfluencies": {"cutoff": 1, "filler": 2}, "timeline_text": "[0:01.0] So [FILLER um] we grew"}
+    assert "[FILLER um]" not in c.describe_speech_metrics(metrics)
+    v2 = c.describe_speech_metrics_v2(metrics)
+    assert "[FILLER um]" in v2 and "1 cut-off words" in v2
+    rendered = c.coach_prompt_v2.invoke({"user_text": "So um we grew", "context": "-", "speech_metrics": v2})
+    assert "{fast n wpm}" in rendered.to_messages()[0].content      # braces survive the template
+
+
+def test_coach_prompt_switch(monkeypatch):
+    from app.prompts import coach as c
+    assert c.coach_prompt_for("v1")[0] is c.coach_prompt and c.coach_prompt_for("v2")[0] is c.coach_prompt_v2
+
+
+def test_whole_file_default_sends_wav_as_flac_and_compressed_as_is(monkeypatch):
+    sent = []
+    monkeypatch.setattr(stt_nyra, "transcribe", lambda data, name, language, **kw:
+                        sent.append((data[:4], name)) or {**json.loads(json.dumps(FIXTURE)), "_meta": {}})
+    samples, _ = _speech_like(3, loud_word=-1)
+    body = stt_nyra.transcribe_pieces(_wav_bytes(samples), "talk.wav", "en", api_key="nl_test_x")
+    assert sent[-1] == (b"fLaC", "talk.flac") and body["_meta"]["pieces"] == 1
+    stt_nyra.transcribe_pieces(b"\x1aE\xdf\xa3webm", "rec.webm", "en", api_key="nl_test_x")
+    assert sent[-1] == (b"\x1aE\xdf\xa3", "rec.webm")
 
 
 # ── provider switch ─────────────────────────────────────────────────

@@ -17,7 +17,8 @@ from typing import AsyncGenerator, Optional
 
 from app.config import LLM_MODEL
 from app.models.schemas import CoachResponse
-from app.prompts.coach import coach_prompt, describe_speech_metrics
+from app import config
+from app.prompts.coach import coach_prompt_for
 from app.services import llm
 from app.services.coach_runs import save_coach_run
 from app.services.llm import daily_limit_message, estimate_tokens, rate_limit_wait_seconds, rate_limited_event, sse, usage_from
@@ -41,6 +42,7 @@ async def stream_coach(
     """Stream the analysis as SSE; see the module docstring for the events."""
     init_traces()
     started = time.perf_counter()
+    coach_prompt, describe_speech_metrics = coach_prompt_for(config.COACH_PROMPT)
     metrics_text = describe_speech_metrics(speech_metrics)
     attempts = 2
     attempt, waits = 1, 0

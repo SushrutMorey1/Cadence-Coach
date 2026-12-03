@@ -97,6 +97,13 @@ NYRA_KEY_MODE = os.getenv("NYRA_KEY_MODE", "live").strip().lower()
 NYRA_BASE_URL = os.getenv("NYRA_BASE_URL", "https://api.nyra-labs.com").rstrip("/")
 NYRA_MODEL = os.getenv("NYRA_MODEL", "crisperwhisper-v2")
 NYRA_TIMEOUT_S = float(os.getenv("NYRA_TIMEOUT_S", "120"))
+# >0: cut long recordings at quiet moments into pieces of about this many seconds, sent in parallel
+# (stt_nyra.transcribe_pieces). 0 (default): the whole recording as one request, WAV re-encoded as FLAC.
+NYRA_PIECE_SEC = float(os.getenv("NYRA_PIECE_SEC", "0"))   # 3 Dec: whole file as FLAC was as fast and more accurate (docs/COACH_EVAL.md 6.2)
+# Coach prompt: v1 = today's; v2 = also reads the measured timeline (prompts/coach.py). v2 needs a blind A/B
+# win (evals/coach_ab.py) before it becomes the default.
+COACH_PROMPT = os.getenv("COACH_PROMPT", "v1").strip().lower()
+NYRA_MAX_PARALLEL = int(os.getenv("NYRA_MAX_PARALLEL", "16"))   # 3 Dec: a cap of 6 sent 11 pieces in two rounds
 
 # ── Azure Speech (TTS) ──────────────────────────────────────────────
 AZURE_SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY")

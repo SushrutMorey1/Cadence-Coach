@@ -116,13 +116,15 @@ def _clock(seconds: float) -> str:
     return f"{int(minutes)}:{rest:04.1f}"
 
 
-def _word_text(event: dict) -> str:
+def _word_text(event: dict, validated_only: bool = True) -> str:
     text = event["text"]
     kind = event["type"]
     if kind in _TAG:
         if kind == "correction" and event.get("intended"):
             return f"[CORRECTED {text}→{event['intended']}]"
         return f"[{_TAG[kind]} {text}]"
+    if validated_only:
+        return text
     p = event.get("prosody") or {}
     if p.get("emphasis"):
         bits = [f"{p['loud_db']:+.0f}dB" if p.get("loud_db") is not None else "",
@@ -133,21 +135,33 @@ def _word_text(event: dict) -> str:
     return text
 
 
-def render_text(timeline: dict) -> str:
-    """The compact annotated transcript described in the module docstring, with a header of totals."""
+VALIDATED_LEGEND = ("Legend: [FILLER x] [REPEAT x] [CUTOFF x] [FALSE START x] [CORRECTED x→y] [SOUND x] "
+                    "[PAUSE n s]; {fast/slow n wpm} = pace of that line.")
+
+
+def render_text(timeline: dict, validated_only: bool = True) -> str:
+    """
+    The compact annotated transcript described in the module docstring, with a header of totals.
+    validated_only (the default, and what the coach receives): only signals measured against human labels
+    (docs/COACH_EVAL.md) — fillers, repeats, cut-offs, false starts, corrections, sounds, pauses, pace.
+    Emphasis, quiet words and the voice summary are left out until a detector for them is validated.
+    """
     m = timeline["metrics"]
     head = [f"Duration {m['duration_sec']}s, {m['word_count']} words, {m['wpm']} wpm overall; "
             f"fillers {m['filler_count']} ({m['filler_rate_pct']}%); long pauses {m['long_pauses']}"
             f" (longest {m['longest_pause_sec']}s)."]
-    ps = timeline.get("prosody_summary")
-    if ps:
+    ps = None if validated_only else timeline.get("prosody_summary")
+    if validated_only:
+        head.append(VALIDATED_LEGEND)
+    elif ps:
         head.append(f"Voice: pitch range {ps['pitch_range_st']} semitones"
                     f"{' (narrow)' if ps.get('pitch_range_narrow') else ''}, loudness spread {ps['loudness_spread_db']} dB, "
                     f"loudness trend {ps['loudness_trend_db']} dB start→end, {ps['emphasised_words']} emphasised word(s) "
                     f"(heuristic), {ps['quiet_words']} quiet word(s).")
-    head.append("Legend: [FILLER x] [REPEAT x] [CUTOFF x] [FALSE START x] [CORRECTED x→y] [SOUND x] "
-                "[PAUSE n s]; *word*(+dB +semitones) = emphasised; word(quiet) = well below the speaker's level; "
-                "{fast/slow n wpm} = pace of that line.")
+    if not validated_only:
+        head.append("Legend: [FILLER x] [REPEAT x] [CUTOFF x] [FALSE START x] [CORRECTED x→y] [SOUND x] "
+                    "[PAUSE n s]; *word*(+dB +semitones) = emphasised; word(quiet) = well below the speaker's level; "
+                    "{fast/slow n wpm} = pace of that line.")
 
     words_by_index = [e for e in timeline["events"] if e["type"] != "pause"]
     pauses_before = {}
@@ -163,7 +177,7 @@ def render_text(timeline: dict) -> str:
             gap = pauses_before.get(id(event))
             if gap is not None and idx != line["first"]:
                 parts.append(f"[PAUSE {gap:.1f}s]")
-            parts.append(_word_text(event))
+            parts.append(_word_text(event, validated_only))
         tail = ""
         if line["wpm"] is not None and (line["wpm"] >= FAST_WPM or line["wpm"] < SLOW_WPM):
             tail = f" {{{'fast' if line['wpm'] >= FAST_WPM else 'slow'} {line['wpm']} wpm}}"

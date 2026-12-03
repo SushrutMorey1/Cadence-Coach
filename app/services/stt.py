@@ -10,6 +10,7 @@ import re
 import sys
 import asyncio
 import logging
+from typing import Optional
 
 from groq import Groq
 
@@ -264,51 +265,15 @@ def transcribe_audio_nyra(file_bytes: bytes, filename: str, language: str = "en"
     the page and the coach prompt work unchanged) plus `provider`, `intended_text`, `tokens`,
     `timeline`, `timeline_text`, `prosody_summary` and `nyra`.
     """
-    from app.services import prosody, speech_timeline, speech_tokens, stt_nyra
+    from app.services import stt_nyra
 
     try:
         with trace("Nyra Transcription API Call", category="network", model=config.NYRA_MODEL,
                    language=language, key_mode=config.NYRA_KEY_MODE) as span:
-            response = stt_nyra.transcribe(file_bytes, filename, language)
+            response = stt_nyra.transcribe_pieces(file_bytes, filename, language)
             meta = response.pop("_meta", {})
-            span["meta"].update({k: meta.get(k) for k in ("request_id", "cost_usd", "attempts", "replayed")})
-
-        with trace("Map Words to Tokens", category="compute") as span:
-            parsed = speech_tokens.from_nyra(response)
-            tokens = parsed["tokens"]
-            span["meta"]["tokens"] = len(tokens)
-            span["meta"]["typed_by"] = parsed["typed_by"]
-
-        with trace("Measure Loudness & Pitch", category="compute") as span:
-            measured = prosody.measure_bytes(file_bytes, tokens) if tokens else None
-            span["meta"]["measured"] = measured is not None
-
-        with trace("Build Timeline", category="compute") as span:
-            timeline = speech_timeline.build(tokens, measured, parsed["duration"])
-            timeline_text = speech_timeline.render_text(timeline) if tokens else ""
-            span["meta"]["events"] = len(timeline["events"])
-            span["meta"]["timeline_chars"] = len(timeline_text)
-
-        m = timeline["metrics"]
-        text = parsed["text"]
-        return {
-            "success": True,
-            "provider": "nyra",
-            "text": text,
-            "intended_text": parsed["intended_text"],
-            **m,
-            "wpm_rating": _rate_wpm(m["wpm"]),
-            "filler_rating": _rate_fillers(m["filler_rate_pct"]),
-            "filler_spans": speech_tokens.char_spans(text, tokens),
-            "segments": [{"start": ln["start"], "end": ln["end"], "text": ln["text"]} for ln in timeline["lines"]],
-            "tokens": tokens,
-            "typed_by": parsed["typed_by"],
-            "timeline": timeline["events"],
-            "timeline_text": timeline_text,
-            "prosody_summary": timeline["prosody_summary"],
-            "nyra": meta,
-            "message": "Transcription successful." if text else "No speech detected in the audio.",
-        }
+            span["meta"].update({k: meta.get(k) for k in ("request_id", "cost_usd", "attempts", "replayed", "pieces")})
+        return nyra_result(response, file_bytes, meta)
     except stt_nyra.NyraError as e:
         logger.error("Nyra transcription failed (%s, request %s): %s", e.code, e.request_id, e)
         if e.needs_top_up:
@@ -317,6 +282,49 @@ def transcribe_audio_nyra(file_bytes: bytes, filename: str, language: str = "en"
     except Exception as e:
         logger.exception("Nyra transcription failed: %s", e)
         return _failure(f"Transcription failed: {str(e)}")
+
+
+def nyra_result(response: dict, file_bytes: bytes, meta: Optional[dict] = None) -> dict:
+    """A Nyra response (already received) → the /api/transcribe result. Shared with evals/coach_ab.py."""
+    from app.services import prosody, speech_timeline, speech_tokens
+
+    meta = meta or {}
+    with trace("Map Words to Tokens", category="compute") as span:
+        parsed = speech_tokens.from_nyra(response)
+        tokens = parsed["tokens"]
+        span["meta"]["tokens"] = len(tokens)
+        span["meta"]["typed_by"] = parsed["typed_by"]
+
+    with trace("Measure Loudness & Pitch", category="compute") as span:
+        measured = prosody.measure_bytes(file_bytes, tokens) if tokens else None
+        span["meta"]["measured"] = measured is not None
+
+    with trace("Build Timeline", category="compute") as span:
+        timeline = speech_timeline.build(tokens, measured, parsed["duration"])
+        timeline_text = speech_timeline.render_text(timeline) if tokens else ""
+        span["meta"]["events"] = len(timeline["events"])
+        span["meta"]["timeline_chars"] = len(timeline_text)
+
+    m = timeline["metrics"]
+    text = parsed["text"]
+    return {
+        "success": True,
+        "provider": "nyra",
+        "text": text,
+        "intended_text": parsed["intended_text"],
+        **m,
+        "wpm_rating": _rate_wpm(m["wpm"]),
+        "filler_rating": _rate_fillers(m["filler_rate_pct"]),
+        "filler_spans": speech_tokens.char_spans(text, tokens),
+        "segments": [{"start": ln["start"], "end": ln["end"], "text": ln["text"]} for ln in timeline["lines"]],
+        "tokens": tokens,
+        "typed_by": parsed["typed_by"],
+        "timeline": timeline["events"],
+        "timeline_text": timeline_text,
+        "prosody_summary": timeline["prosody_summary"],
+        "nyra": meta,
+        "message": "Transcription successful." if text else "No speech detected in the audio.",
+    }
 
 
 def _failure(message: str) -> dict:

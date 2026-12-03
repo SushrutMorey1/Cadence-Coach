@@ -270,7 +270,8 @@ def cmd_pauses(args) -> int:
 
     # 2. score the models against it
     print(f"{'source':10} {'clip':18} {'reference':>9} {'found':>6} {'extra':>6}")
-    for source in ("whisper", "nyra-live"):
+    pieces = sorted(p.name for p in coach_stt.OUT.glob("nyra-live-pieces*") if p.is_dir())
+    for source in ("whisper", "nyra-live", *pieces):
         tot = {"tp": 0, "fp": 0, "fn": 0}
         for audio, ref, levels, lvl, span in clips:
             result = coach_stt.analyse(source, audio)
@@ -472,7 +473,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("score", "emphasis"):
         p = sub.add_parser(name)
-        p.add_argument("--source", choices=("whisper", "nyra-live"), default="whisper")
+        p.add_argument("--source", default="whisper", help="whisper, nyra-live or nyra-live-piecesN")
     sub.choices["score"].add_argument("--details", action="store_true", help="list the missed and extra events")
     sub.add_parser("label-emphasis")
     sub.add_parser("pauses", help="pause reference from the audio's silences; score both models on it")

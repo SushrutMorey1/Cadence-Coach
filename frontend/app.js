@@ -959,8 +959,9 @@ function resizeCanvas(canvas) {
 // ── Transcribe & Analyze ──────────────────────────────────
 function speechMetricsFrom(data) {
   if (!data) return null;
+  // timeline_text and disfluencies exist only on the CrisperWhisper path; the v1 coach prompt ignores them
   const keys = ['wpm', 'wpm_rating', 'duration_sec', 'word_count', 'filler_count', 'filler_rate_pct', 'filler_words',
-    'repeated_words', 'long_pauses', 'longest_pause_sec', 'fastest_stretch'];
+    'repeated_words', 'long_pauses', 'longest_pause_sec', 'fastest_stretch', 'disfluencies', 'timeline_text'];
   const out = {};
   keys.forEach((k) => { if (data[k] != null) out[k] = data[k]; });
   return Object.keys(out).length ? out : null;
