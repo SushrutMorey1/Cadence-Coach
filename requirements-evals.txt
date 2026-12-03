@@ -1,0 +1,10 @@
+# Extra packages for the Coach evaluations in evals/ (not needed to run the app).
+# Install on top of requirements.txt:  pip install -r requirements-evals.txt
+# Versions are the ones the results in docs/COACH_EVAL.md were produced with.
+
+# models compared for emphasis (evals/coach_emphasis_model.py)
+scikit-learn==1.9.1
+# WavLM Base+ features (evals/coach_ssl_features.py); CPU build:
+#   pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+transformers==5.24.1

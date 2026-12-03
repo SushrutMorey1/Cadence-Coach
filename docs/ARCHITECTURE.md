@@ -39,6 +39,19 @@ The two halves run as separate tasks and talk to the single SSE response through
 - two-tier fillers — `um`, `uh`, `you know`, … count anywhere; `so`, `like`, `right`, `okay`, `well` only when sentence-initial or set off by punctuation (Whisper punctuates, which is what makes this reliable). Character spans come back so the UI can highlight them in place;
 - stutters (`the the`), long pauses (> 0.7 s between segments), the fastest and slowest stretch from segment timings.
 
+With `STT_PROVIDER=nyra` the recording goes instead to CrisperWhisper 2.0 through Nyra's API (`services/stt_nyra.py`;
+the whole file in one request, WAV re-encoded as FLAC). Its response has a verbatim track with word timings and an
+alignment that types every disfluency. Then:
+
+- `speech_tokens.py` maps it to one token format (word, filler, repetition, cut-off, false start, correction, sound);
+- `prosody.py` measures loudness and pitch per word with Praat, relative to the speaker's own level;
+- `speech_timeline.py` places everything, pauses included, on one timeline and renders a compact text for the coach.
+  By default that text carries only the signals validated against human labels (docs/COACH_EVAL.md): fillers,
+  repeats, cut-offs, false starts, corrections, pauses and pace. Emphasis is measured but not passed on.
+
+The result keeps the Whisper path's keys, so the page and prompt v1 work unchanged, and adds `timeline_text`.
+`COACH_PROMPT=v2` makes the coach read it.
+
 **Coaching** (`services/coach.py`): the prompt gets a third input, `speech_metrics`, rendered as plain facts by `prompts/coach.py::describe_speech_metrics()`; the model must quote them, add a filler- or pace-specific action when they are out of band, and fill `delivery_notes`. The output is one JSON object, so raw tokens are not readable; the client uses them to light up each dimension as its score appears, while the server validates the final object with `CoachResponse` and retries a bad parse silently (`retry` event) — nothing user-visible is committed until `result`. `KeyMoment.technique` and `ModulationSuggestion.instruction` accept each other's name, because models sometimes swap the two look-alike fields and a retry costs a whole second call. Every run is stored (`coach_runs`) and `/api/coach/history` returns deltas.
 
 **Output size is latency.** Coach time is dominated by its ~800 output tokens; the prompt's ceiling (850) is the knob.

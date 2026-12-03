@@ -139,6 +139,10 @@ The app needs a running MySQL server and Google OAuth credentials, and it refuse
 | `AZURE_SPEECH_KEY` / `AZURE_SPEECH_REGION` | — / `centralindia` | Required for speech. |
 | `LLM_MODEL` | `qwen/qwen3.8-27b` | Any Groq chat model. Check `/api/health → llm.available`. |
 | `WHISPER_MODEL` | `whisper-large-v3` | `-turbo` is faster but hears fewer fillers. |
+| `STT_PROVIDER` | `whisper` | `nyra` uses CrisperWhisper 2.0 through Nyra's API (billed, $0.90 per audio hour): verbatim words with timings and a measured delivery timeline. See docs/COACH_EVAL.md. |
+| `NYRA_API_KEY` / `NYRA_API_KEY_TEST` / `NYRA_KEY_MODE` | — / — / `live` | Nyra keys; `test` uses the free key, which returns a dummy transcript. |
+| `NYRA_PIECE_SEC` / `NYRA_MAX_PARALLEL` | `0` / `16` | `0` sends the whole recording (WAV re-encoded as FLAC); a number cuts it into parallel pieces of about that many seconds. |
+| `COACH_PROMPT` | `v1` | `v2` makes the Coach read the measured timeline. Not the default until it wins a blind A/B. |
 | `SAFETY_JUDGE` | `on` | A short judge call (about 740 tokens) decides write / write with a note / refuse before the script is shown; `off` goes back to the single all-in-one prompt. See docs/SAFETY_EVAL.md. |
 | `JUDGE_PARALLEL` | `on` | Judge and writer start together and the script is held back until the verdict. |
 | `TTS_POOL_SIZE` | `3` | Pre-warmed synthesizers = how many pieces render in parallel. |
@@ -246,6 +250,7 @@ evals/                      The blind quality test: director_cases.json, run_dir
 - **Parallel work is timed outside the profiler.** Worker threads and concurrent tasks cannot share the profiler's span stack, so each piece reports its timings and they are recorded with explicit parents (`profiler.add_span`).
 - **Groq retires models.** `llama-3.3-70b-versatile` vanished in Oct 2026 and every feature returned 404. The default is now `qwen/qwen3.8-27b`; `/api/health` checks availability at boot and the page shows a banner if it is gone.
 - **Rate limits are visible.** The groq SDK retries a 429 silently (~25 s of dead air). The client is created with `max_retries=0`; streams emit a `rate_limited` event with the wait and resume by themselves.
+- **The Coach's measured delivery is being rebuilt on CrisperWhisper** (off by default, `STT_PROVIDER=nyra`). On 12 minutes of independent, human-labelled meeting speech it caught 96% of fillers against Whisper's 62% and 95% of real pauses against 24%, and only it detects cut-off words. Word-level emphasis works on read speech (F1 0.88) but not yet on conversation, so the Coach is not told about emphasis. Methods, numbers and caveats: docs/COACH_EVAL.md.
 - **MySQL and Google sign-in are required.** Users, history, metrics and the rate-limit ledger must live in one persistent database, and the signed-in email is the rate-limit key, so no request falls back to an IP address a client controls.
 
 ## Known limitations

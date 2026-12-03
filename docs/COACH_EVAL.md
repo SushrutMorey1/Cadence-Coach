@@ -398,7 +398,24 @@ on random conversational words. Pretrained features were the last option tried f
 
 ## 10. Reproduce
 
-Everything below `evals/out/` is git-ignored (datasets, transcripts, listening answers).
+Everything below `evals/out/` is git-ignored (datasets, transcripts, listening answers). The emphasis models
+need the extra packages in `requirements-evals.txt`.
+
+**Running the paid and keyed steps safely** (lessons from this work):
+- Nyra calls are billed. Every billed command prints its cost first and spends nothing without `--yes`; free
+  dry runs use the `nl_test_` key. Transcriptions are cached, so a recording is paid for once.
+- Evaluations use a separate Groq account's key, set only for the command; the key in `.env` is not read.
+  In PowerShell, load it from the clipboard so it is never shown or saved in history:
+  `$env:GROQ_API_KEY = (Get-Clipboard).Trim(); Set-Clipboard -Value " "`, and `Remove-Item Env:GROQ_API_KEY`
+  afterwards. Two things went wrong before this: `Read-Host` without `-AsSecureString` showed the key on
+  screen (it was then treated as exposed), and the masked prompt stored the Ctrl+V keystroke instead of the
+  key, which Groq answered with a bare HTTP 400. `python -m evals.coach_stt check-groq` describes the key
+  (length, prefix, whitespace) without printing it and tests it against Groq.
+- Paste multi-line commands one line at a time: a prompt can take the next pasted line as its answer.
+
+Data handling notes: the owner's own clips came as raw AAC with no container and a damaged first packet
+(~20 ms); they were converted to 16 kHz mono FLAC, skipping that packet. The AMI audio server answers HTTP
+503 intermittently; the fetcher retries with a growing wait.
 
 ```
 python -m evals.coach_data fetch                                     # AMI excerpts + StressTest
