@@ -119,14 +119,18 @@ async def _coach_once(llm, side: dict) -> tuple:
     metrics_text = describe(side["metrics"])
     value = await prompt.ainvoke({"user_text": side["user_text"], "context": DEFAULT_CONTEXT,
                                   "speech_metrics": metrics_text})
-    for attempt in range(1, 6):
+    for attempt in range(1, 11):
         started = time.perf_counter()
         try:
             msg = await llm.ainvoke(value)
         except Exception as exc:
             wait = rate_limit_wait_seconds(exc)
-            if wait is None or attempt == 5:
+            if wait is None or attempt == 10:
                 raise
+            # The free tier also caps OUTPUT at 1,000 tokens a minute and a coach answer is ~850, so short
+            # retry-after hints keep failing (3 Dec); wait out the whole window instead.
+            if "output tokens per minute" in str(exc).lower():
+                wait = max(wait, 61.0)
             print(f"    Groq rate limit: waiting {wait:.0f} s (visible, not silent)", flush=True)
             await asyncio.sleep(wait + 1)
             continue

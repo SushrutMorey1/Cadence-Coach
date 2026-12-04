@@ -210,6 +210,41 @@ available). Finer splitting cannot reach a drastic drop because of the per-reque
 is to transcribe while the user is still speaking, so only the last short piece is left after they stop
 *(to be built and measured, with the same boundary check)*.
 
+### 6.3 Blind A/B: today's Coach against the timeline-reading Coach (3–4 Dec)
+
+A = today's Coach (Whisper + prompt v1). B = the new one (CrisperWhisper timeline, validated signals only, prompt
+v2). Both generated fresh in the same run on 10 recordings: the owner's 6 practice clips and the 4 AMI excerpts.
+Coach model: Qwen 27B on Groq.
+
+**Automatic fact check** (`evals/coach_ab.py facts`):
+
+| | Cited numbers found in the data given | Input error vs reference, mean (um/uh fillers / long pauses / wpm) |
+|---|---|---|
+| Own clips, A / B | 20/30 (67%) / 51/59 (86%) | 1.2 / 3.0 / – against **0.0 / 0.0** / – |
+| AMI, A / B | 29/33 (88%) / 50/51 (98%) | 3.5 / 24.2 / 16.1 against 2.8 / 9.0 / 8.8 |
+| Combined, A / B | 49/63 (78%) / **101/110 (92%)** | 2.4 / 20.0 / 16.1 against **1.4 / 7.2 / 8.8** |
+
+Neither side stated a loudness or pitch measurement. Most "not in the data" numbers are targets ("aim for
+140 wpm"), which the check cannot tell apart from claims.
+
+**Blind judge** (the `coach-judge` instructions, run on Claude Opus 5.5 because Fable 5.2 needed usage credits;
+each recording judged twice with sides swapped):
+
+| Set | New (B) | Today (A) | Same |
+|---|---|---|---|
+| Own clips | 3 | 2 | 1 |
+| AMI | 4 | 0 | 0 |
+| **Combined** | **7** | **2** | **1** |
+
+The judge gave the same answer both ways round on 10 of 10 recordings. B won on accuracy (it reported the 5
+planted fillers where A reported one "so"; A claimed 190 wpm where 136 was measured; A's answer on one clip
+degenerated into a loop). A's two wins came from B reporting a repeat where the owner's truth file says none;
+CrisperWhisper heard a repeat in one of those clips earlier, so the truth file may be what is wrong (to be
+checked by listening). B misread "fifty million" as "15 million" once.
+
+**Not done yet:** the owner's own blind verdicts (10 items prepared). Per the owner's rule the defaults
+(`STT_PROVIDER`, `COACH_PROMPT`) do not change until both judgements are in.
+
 ## 7. Emphasis
 
 Emphasis matters at word level: stressing a different word changes what the speaker means. The aim,
@@ -386,7 +421,7 @@ on random conversational words. Pretrained features were the last option tried f
 
 ## 9. Open items
 
-1. **Ship the reliable part:** run the blind A/B (built, waiting to be run); if v2 wins, turn on
+1. **Ship the reliable part:** the blind A/B judge prefers v2 7–2–1 (6.3); the owner's verdicts are pending. If they agree, turn on
    `STT_PROVIDER=nyra` and `COACH_PROMPT=v2`. Speed is now ~12 s against ~4 s for a 3-minute recording.
 6. **Transcribe while the user is speaking**, so only the last short piece is left when they stop; measure the
    wait and check fillers and pauses at piece boundaries, as in 6.2.
